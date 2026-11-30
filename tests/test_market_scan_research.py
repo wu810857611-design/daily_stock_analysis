@@ -65,6 +65,7 @@ def configured(monkeypatch):
         monkeypatch.setattr(ak, name, lambda **kwargs: pd.DataFrame())
     monkeypatch.setattr("src.services.market_scan_research.announcement_excerpt",
                         lambda *args: {"body_excerpt_available": False})
+    monkeypatch.setattr("src.services.market_scan_research.szse_announcement_index", lambda *_: {"rows": []})
     monkeypatch.setattr(ak, "stock_zh_a_disclosure_report_cninfo", announcements)
     monkeypatch.setattr("src.services.market_scan_research.cninfo_issuer", lambda code: "fixture")
     monkeypatch.setattr("src.services.market_scan_research.cninfo_issuers",
@@ -750,6 +751,41 @@ def test_actual_https_index_transport_integrates_with_parent_cache(configured, m
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     assert recorded == [["lookup", "603259"], ["index", "603259,fixture"],
                         ["lookup", "300473"], ["index", "300473,fixture"]]
+
+
+def test_szse_official_index_reaches_verified_document_without_cninfo_lookup(configured, monkeypatch):
+    import json
+    from contextlib import nullcontext
+    from src.services import research_evidence
+
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    path = f"/disc/disk03/finalpage/{day}/3e4ddfd3-7c46-4525-bf9b-de88a0040960.PDF"
+
+    def post(url, *, json, **kwargs):
+        assert url == "https://www.szse.cn/api/disc/announcement/annList"
+        assert json["stock"] == ["300085"] and not kwargs["allow_redirects"]
+        return nullcontext(SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+            iter_content=lambda _: [payload]))
+
+    payload = json.dumps({"announceCount": 2, "data": [
+        {"secCode": ["000001"], "publishTime": day, "attachPath": path, "title": "其他公司"},
+        {"secCode": ["300085"], "publishTime": day, "attachPath": path, "title": "银之杰：担保公告"},
+    ]}).encode()
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("src.services.market_scan_research.szse_announcement_index",
+                        research_evidence.szse_announcement_index)
+
+    def excerpt(url, code, name):
+        assert url == f"https://disc.static.szse.cn{path}"
+        assert (code, name) == ("300085", "银之杰")
+        return {"body_excerpt_available": True, "excerpt": "担保期限及金额见原文"}
+
+    monkeypatch.setattr("src.services.market_scan_research.announcement_excerpt", excerpt)
+    result = ScanResearchCollector(5)({**CANDIDATE, "code": "300085", "name": "银之杰"})
+    item, = result["announcements"]["items"]
+    assert item["source"] == "szse" and item["body_excerpt_available"]
+    assert result["announcements"]["body_excerpt_count"] == 1
+    assert not any(event.get("provider", "").startswith("cninfo:") for event in result["diagnostics"])
 
 
 def test_exact_issuer_timeout_uses_original_bounded_map_fallback(configured, monkeypatch):
