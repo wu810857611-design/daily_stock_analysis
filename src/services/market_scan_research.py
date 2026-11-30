@@ -18,6 +18,7 @@ from src.services.scan_news_fallbacks import admit_news, eastmoney_news, rss_hea
 from src.services.research_execution import ResearchCallError, run_isolated
 from src.services.research_evidence import (
     announcement_document_url, announcement_excerpt, cninfo_issuer, cninfo_announcement_index, cninfo_issuers, recent_valuation,
+    SZSE_ANNOUNCEMENT_HOST, szse_announcement_index, szse_stock_code,
 )
 
 
@@ -74,7 +75,8 @@ class ResearchBudget:
                 # Keep official download/parse phases even when the worker is
                 # killed; they stay in artifact diagnostics, outside model evidence.
                 if self.stage == "announcements":
-                    result = run_isolated(callback, budget, execution_diagnostics=event.setdefault("execution", {}))
+                    result = run_isolated(callback, budget, network_timeout_seconds=budget,
+                                          execution_diagnostics=event.setdefault("execution", {}))
                 else:
                     result = run_isolated(callback, budget)
                 if getattr(result, "success", True) is False:
@@ -128,10 +130,10 @@ class ScanResearchCollector:
         ttl = max(0, config.fundamental_cache_ttl_seconds)
         stage_limit = max(0.0, config.fundamental_stage_timeout_seconds)
 
-        def stage(name: str) -> ResearchBudget:
-            return ResearchBudget(min(stage_limit, max(0.0, deadline - time.monotonic())),
+        def stage(name: str, seconds: float = stage_limit) -> ResearchBudget:
+            return ResearchBudget(min(seconds, max(0.0, deadline - time.monotonic())),
                                   code, name, events, config.fundamental_retry_max,
-                                  min(config.fundamental_fetch_timeout_seconds, stage_limit / 2))
+                                  min(config.fundamental_fetch_timeout_seconds, seconds / 2))
 
         def cached_call(budget: ResearchBudget, callback: Callable[[], Any], key: str,
                         cache_validator: Callable[[Any], bool] | None = None, *,
@@ -244,36 +246,56 @@ class ScanResearchCollector:
 
         announcements = {"status": "unavailable", "evidence_type": "official_announcement_index",
                          "content_reviewed": False, "items": [], "rejected_rows": []}
-        budget = stage("announcements")
+        shenzhen = szse_stock_code(code)
+        # A direct Shenzhen exchange index plus its official PDF may need more
+        # wall time than one index request. It still shares the candidate cap.
+        announcement_seconds = max(stage_limit, min(stage_limit * 1.5, 12.0)) if shenzhen else stage_limit
+        budget = stage("announcements", announcement_seconds)
         try:
             offshore = code.startswith("HK")
             target = code[2:] if offshore else code
             org_id = None
-            try:
-                # Keep time for the official directory and issuer-scoped index if lookup stalls.
-                identity_budget = ResearchBudget(
-                    max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
-                    retry_max=1, request_timeout=budget.request_timeout,
+            index = None
+            source = "cninfo"
+            if shenzhen:
+                exchange_key = f"szse:announcements:{code}:{now.date()}"
+                exchange_budget = ResearchBudget(
+                    max(0, budget.deadline - time.monotonic()) * 2 / 3, code, "announcements", events,
+                    retry_max=1, request_timeout=min(7.5, config.fundamental_fetch_timeout_seconds),
                 )
-                org_id = cached_call(identity_budget, lambda: cninfo_issuer(code),
-                                     f"cninfo:issuer_lookup:{code}", reserve_for_fallback=False)
-            except ResearchCallError as exc:
-                # Conflicting official identities must not be resolved by
-                # silently selecting a different endpoint's answer.
-                if exc.error_class == "announcement_issuer_identity_ambiguous":
-                    raise
-                errors.append(f"announcement_issuer_lookup:{exc.error_class}")
-            if org_id is None:
-                # The existing market map remains a bounded fallback.
-                # Cache it in the parent, never inside a worker.
-                issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
-                                      f"cninfo:issuers:{'hke' if offshore else 'szse'}")
-                org_id = issuers.get(target)
-            if not org_id:
-                raise ResearchCallError("announcement_issuer_not_found")
-            announcement_key = f"cninfo:announcements:{code}:{now.date()}"
-            index = cached_call(budget, lambda: cninfo_announcement_index(
-                code, org_id, now, config.news_max_age_days), announcement_key)
+                try:
+                    exchange_index = cached_call(exchange_budget, lambda: szse_announcement_index(
+                        code, now, config.news_max_age_days), exchange_key, reserve_for_fallback=False)
+                    if exchange_index["rows"]:
+                        index, source, announcement_key = exchange_index, "szse", exchange_key
+                    else:
+                        self._cache.pop(exchange_key, None)
+                except ResearchCallError as exc:
+                    errors.append(f"szse_announcements:{exc.error_class}")
+            if index is None:
+                # Reserve time for the directory and document if issuer lookup stalls.
+                try:
+                    identity_budget = ResearchBudget(
+                        max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
+                        retry_max=1, request_timeout=budget.request_timeout,
+                    )
+                    org_id = cached_call(identity_budget, lambda: cninfo_issuer(code),
+                                         f"cninfo:issuer_lookup:{code}", reserve_for_fallback=False)
+                except ResearchCallError as exc:
+                    if exc.error_class == "announcement_issuer_identity_ambiguous":
+                        raise
+                    errors.append(f"announcement_issuer_lookup:{exc.error_class}")
+                if org_id is None:
+                    issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
+                                          f"cninfo:issuers:{'hke' if offshore else 'szse'}")
+                    org_id = issuers.get(target)
+                if not org_id:
+                    raise ResearchCallError("announcement_issuer_not_found")
+                announcement_key = f"cninfo:announcements:{code}:{now.date()}"
+                index = cached_call(budget, lambda: cninfo_announcement_index(
+                    code, org_id, now, config.news_max_age_days), announcement_key)
+            hosts = ({SZSE_ANNOUNCEMENT_HOST} if source == "szse" else
+                     {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"})
             announcements["query"] = index["query"]
             items = []
             invalid_rows = 0
@@ -300,10 +322,10 @@ class ScanResearchCollector:
                         in_window = earliest <= published <= datetime.now(now.tzinfo)
                 identity = str(row.get("代码") or "").strip().zfill(5 if code.startswith("HK") else 6)
                 reason = ""
-                if identity != target or str(row.get("orgId") or "") != org_id:
+                if identity != target or (source == "cninfo" and str(row.get("orgId") or "") != org_id):
                     reason = "identity_mismatch"
                 elif (not row.get("公告标题")
-                        or host not in {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"}
+                        or host not in hosts
                         or urlparse(url).scheme not in {"http", "https"} or not in_window):
                     reason = "invalid_title_source_or_date"
                 if reason:
@@ -313,7 +335,7 @@ class ScanResearchCollector:
                             "title": str(row.get("公告标题") or "")[:300], "url": url[:1000], "published_date": date[:100]})
                     continue
                 item = {"title": str(row["公告标题"]), "url": url,
-                        "published_date": published.isoformat(), "source": "cninfo"}
+                        "published_date": published.isoformat(), "source": source}
                 if date_only:
                     item["publication_precision"] = "date"
                 items.append(item)

@@ -16,7 +16,8 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Tuple, Callable
@@ -247,6 +248,7 @@ class StockAnalysisPipeline:
         self._daily_market_context_service_lock = threading.Lock()
         self._concept_rankings_cache_lock = threading.Lock()
         self._concept_rankings_cache: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+        self._close_market_context_slots = threading.BoundedSemaphore(self.max_workers)
         
         # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）
         try:
@@ -528,11 +530,7 @@ class StockAnalysisPipeline:
                 logger.warning(f"{stock_name}({code}) 基本面聚合失败: {e}")
                 fundamental_context = self.fetcher_manager.build_failed_fundamental_context(code, str(e))
 
-            fundamental_context = self._attach_belong_boards_to_fundamental_context(
-                code,
-                fundamental_context,
-            )
-            market_structure_context = self._build_market_structure_context(
+            fundamental_context, market_structure_context = self._enrich_market_context(
                 code=code,
                 stock_name=stock_name,
                 market=market,
@@ -1102,6 +1100,59 @@ class StockAnalysisPipeline:
         )
 
         return enhanced
+
+    def _enrich_market_context(
+        self, *, code: str, stock_name: str, market: str, fundamental_context: Dict[str, Any],
+        trade_date: Any, market_phase_summary: Optional[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """Keep optional post-close market evidence off the stock worker's critical path."""
+        def enrich():
+            enriched = self._attach_belong_boards_to_fundamental_context(code, fundamental_context)
+            structure = self._build_market_structure_context(
+                code=code, stock_name=stock_name, market=market, fundamental_context=enriched,
+                trade_date=trade_date, market_phase_summary=market_phase_summary,
+            )
+            return enriched, structure
+
+        if not getattr(self, "close_analysis_date", None):
+            return enrich()
+
+        timeout = min(
+            float(getattr(self.config, "fundamental_stage_timeout_seconds",
+                          FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT)),
+            FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+        )
+        slots = self._close_market_context_slots
+        if timeout <= 0 or not slots.acquire(blocking=False):
+            logger.warning("[%s] 收盘附加行情证据跳过：预算不足或在途查询已满", code)
+            return fundamental_context, None
+
+        outcome: Future = Future()
+        context = copy_context()
+
+        def run():
+            try:
+                outcome.set_result(context.run(enrich))
+            except BaseException as exc:
+                outcome.set_exception(exc)
+            finally:
+                slots.release()
+
+        worker = threading.Thread(target=run, daemon=True, name=f"close-market-context-{code}")
+        logger.info("[%s] 收盘附加行情证据开始，期限 %.1fs", code, timeout)
+        try:
+            worker.start()
+        except RuntimeError:
+            slots.release()
+            logger.warning("[%s] 收盘附加行情证据线程无法启动", code, exc_info=True)
+            return fundamental_context, None
+        try:
+            result = outcome.result(timeout=timeout)
+        except Exception as exc:
+            logger.warning("[%s] 收盘附加行情证据降级：%s", code, type(exc).__name__)
+            return fundamental_context, None
+        logger.info("[%s] 收盘附加行情证据完成", code)
+        return result
 
     def _attach_belong_boards_to_fundamental_context(
         self,

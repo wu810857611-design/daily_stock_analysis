@@ -978,6 +978,37 @@ def test_hk_partial_tencent_only_supplements_missing_verified_members(
         assert bool(gap["recovered"]) is recovers
 
 
+def test_hk_gap_targets_only_missing_codes_before_full_market_fallback(tmp_path):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+    def unavailable():
+        raise TimeoutError("connect endpoint unavailable")
+
+    def primary(codes):
+        assert codes == ["HK00700", "HK00981"]
+        return {"is_connect_universe": True, "source": "tencent", "records": [
+            {"code": "HK00700", "name": "TENCENT", "price": 100, "change_pct": 1,
+             "amount": 1000, "volume": 10, "provider_timestamp": NOW.isoformat()},
+        ]}
+
+    requested = []
+    def targeted(codes):
+        requested.extend(codes)
+        return {"is_connect_universe": True, "source": "sina.hk_membership_batch", "records": [
+            {"code": "HK00981", "name": "SMIC", "price": 20, "change_pct": 1,
+             "amount": 1000, "volume": 50, "provider_timestamp": NOW.isoformat()},
+        ]}
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
+                       hk_membership_loader=primary)
+    service.hk_gap_snapshot_loader = targeted
+    service.hk_all_snapshot_loader = lambda: pytest.fail("full-market fallback not required")
+    diag = service.run_l1().diagnostics
+    recovered = json.loads(service.config.hk_cache_path.read_text())["records"]
+    assert requested == ["HK00981"]
+    assert {row["code"]: row["price"] for row in recovered} == {"HK00700": 100, "HK00981": 20}
+    assert diag["hk_quote_gap_recovery"]["remaining_missing_count"] == 0
+
+
 def test_hk_connect_primary_keeps_invalid_rows_in_expected_coverage(tmp_path):
     result = _service(
         tmp_path, qwen=ReviewRecorder(), deepseek=ReviewRecorder(),
@@ -3289,6 +3320,35 @@ def test_hk_daily_recovery_respects_budget_and_reaps_hung_request(tmp_path, monk
     assert result.diagnostics["hk_close_daily_recovery"]["attempts"] == {"HK00981": "TimeoutError"}
     assert result.diagnostics["hk_snapshot_coverage"]["missing_codes"] == ["HK00981"]
     assert not multiprocessing.active_children()
+
+
+def test_unavailable_exchange_close_uses_confirmed_batch_before_individual_daily_bars(tmp_path):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+
+    def unavailable():
+        raise TimeoutError("connect endpoint unavailable")
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
+                       clock=lambda: NOW.replace(hour=20))
+    service.hk_close_bulk_loader = lambda *_: None
+    service.hk_close_daily_loader = lambda *_: pytest.fail("no per-stock recovery required")
+
+    def confirmed(day, codes):
+        assert day == NOW.date()
+        assert codes == {"HK00700", "HK00981"}
+        rows = {code: {"code": code, "name": code, "price": 100, "change_pct": 0,
+                       "volume": 0, "amount": 0, "trade_date": day.isoformat()}
+                for code in codes}
+        return {"rows": rows, "tencent_count": 2, "sina_count": 2, "provider_errors": []}
+
+    service.hk_close_confirmation_loader = confirmed
+    diag = service.run_l1().diagnostics
+    coverage = diag["hk_snapshot_coverage"]
+    assert coverage["covered_count"] == 2 and coverage["suspended_codes"] == []
+    diag = diag["hk_close_daily_recovery"]
+    assert diag["source"] == "tencent+sina.hk_closing_snapshots"
+    assert diag["closing_snapshot_confirmation"]["recovered_count"] == 2
+    assert diag["attempts"] == {}
 
 
 @pytest.mark.parametrize("stamped", [False, True])

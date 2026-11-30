@@ -5,6 +5,8 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from api.v1.schemas.history import ReportDetails
@@ -52,6 +54,33 @@ class _HangingConceptRankingFetcher:
 class PipelineRelatedBoardsTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         DataFetcherManager.clear_concept_rankings_cache_for_tests()
+
+    def test_stalled_close_board_query_releases_the_stock_worker(self) -> None:
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.close_analysis_date = date(2026, 11, 30)
+        pipeline.config = SimpleNamespace(fundamental_stage_timeout_seconds=0.1)
+        pipeline._close_market_context_slots = threading.BoundedSemaphore(1)
+        pipeline.fetcher_manager = MagicMock()
+        pipeline._build_market_structure_context = MagicMock(return_value={})
+        release = threading.Event()
+        started = threading.Event()
+
+        def stalled(*_):
+            started.set()
+            release.wait(timeout=2)
+            return []
+
+        pipeline.fetcher_manager.get_belong_boards.side_effect = stalled
+        fundamental = {"market": "cn"}
+        args = dict(code="600094", stock_name="案例", market="cn", fundamental_context=fundamental,
+                    trade_date=pipeline.close_analysis_date, market_phase_summary=None)
+        try:
+            self.assertEqual(pipeline._enrich_market_context(**args), (fundamental, None))
+            self.assertTrue(started.is_set())
+            self.assertEqual(pipeline._enrich_market_context(**{**args, "code": "600519"}), (fundamental, None))
+            pipeline.fetcher_manager.get_belong_boards.assert_called_once()
+        finally:
+            release.set()
 
     def test_attach_belong_boards_shallow_copies_context_before_injecting(self) -> None:
         pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)

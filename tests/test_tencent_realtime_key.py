@@ -3,9 +3,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from io import BytesIO
 
 from scripts.intraday_session import TencentBatchQuoteFetcher, parse_tencent_batch, to_tencent_symbol
 from src.services.tencent_market_snapshot import _parse_payload, load_fresh_hk_membership_snapshot
+from src.services import tencent_market_snapshot as snapshot
 
 NOW = datetime(2026, 11, 4, 9, 32, tzinfo=ZoneInfo('Asia/Shanghai'))
 
@@ -95,3 +97,38 @@ def test_live_hk_key_does_not_admit_an_unknown_or_different_currency(currency):
     assert fetcher.fetch(['HK00981'], now=NOW)['HK00981'].is_stale
     reason = 'unsupported_currency' if currency else 'missing_currency'
     assert fetcher.last_diagnostics['route_rejections'] == {reason: 2}
+
+
+@pytest.mark.parametrize("age", [90, 91, -1])
+def test_targeted_sina_rejects_old_or_future_quotes(age):
+    stamp = NOW - timedelta(seconds=age)
+    fields = [""] * 19
+    fields[1], fields[6], fields[8], fields[11], fields[12] = "中芯国际", "42.56", "0.2", "42560", "1000"
+    fields[17], fields[18] = stamp.strftime("%Y/%m/%d %H:%M:%S").split()
+    raw = f'var hq_str_rt_hk00981="{",".join(fields)}";'.encode("gb18030")
+    result = snapshot.load_sina_hk_membership_snapshot(
+        ["HK00981"], now=NOW, opener=lambda *_args, **_kwargs: BytesIO(raw),
+    )
+    assert bool(result["records"]) is (age == 90)
+
+
+@pytest.mark.parametrize(("seconds", "price", "confirmed"), [(1, 42.56, True), (3, 42.56, False), (1, 42.57, False)])
+def test_confirmed_close_requires_agreeing_prices_and_nearby_timestamps(monkeypatch, seconds, price, confirmed):
+    fetched = NOW.replace(hour=20)
+    stamp = NOW.replace(hour=16, minute=8)
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, *_):
+            return fetched
+
+    def payload(stamp, price):
+        return {"records": [{"code": "HK00981", "name": "中芯国际", "price": price, "change_pct": 1.2,
+                             "provider_timestamp": stamp.isoformat(), "volume": 1000, "amount": 42560}],
+                "provider_errors": []}
+
+    monkeypatch.setattr(snapshot, "datetime", FixedTime)
+    monkeypatch.setattr(snapshot, "load_fresh_hk_membership_snapshot", lambda *_a, **_kw: payload(stamp, 42.56))
+    monkeypatch.setattr(snapshot, "load_sina_hk_membership_snapshot",
+                        lambda *_a, **_kw: payload(stamp + timedelta(seconds=seconds), price))
+    assert bool(snapshot.load_confirmed_hk_closes(NOW.date(), {"HK00981"})["rows"]) is confirmed

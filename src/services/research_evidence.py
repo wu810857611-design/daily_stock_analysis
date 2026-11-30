@@ -19,6 +19,15 @@ from src.services.research_execution import record_isolated_phase
 
 
 _OFFICIAL_MAX_BYTES = 2 * 1024 * 1024
+SZSE_ANNOUNCEMENT_HOST = "disc.static.szse.cn"
+_SZSE_PDF_PATH = re.compile(
+    r"/disc/disk[0-9]{2}/finalpage/(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})/"
+    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.pdf", re.I,
+)
+
+
+def szse_stock_code(code: str) -> bool:
+    return re.fullmatch(r"(?:00[0-3]|30[01])[0-9]{3}", code) is not None
 
 
 def _official_body(response: Any, kind: str) -> bytearray:
@@ -186,6 +195,51 @@ def cninfo_announcement_index(code: str, org_id: str, now: datetime, max_age_day
             "coverage": "latest_page_sample"}}
 
 
+def szse_announcement_index(code: str, now: datetime, max_age_days: int) -> dict:
+    """Use Shenzhen's official code-scoped index with an exchange-hosted PDF."""
+    import requests
+
+    if not szse_stock_code(code):
+        raise AnnouncementEvidenceError("announcement_query_identity_invalid")
+    start = (now - timedelta(days=max_age_days)).date().isoformat()
+    end = now.date().isoformat()
+    url = "https://www.szse.cn/api/disc/announcement/annList"
+    params = {"seDate": [start, end], "channelCode": ["listedNotice_disc"],
+              "stock": [code], "pageSize": 30, "pageNum": 1}
+    record_isolated_phase("official_request_started")
+    with requests.post(url, json=params, headers={"Referer": "https://www.szse.cn/",
+                       "User-Agent": "Mozilla/5.0"}, stream=True, timeout=(5, 6),
+                       allow_redirects=False) as response:
+        raw = _official_body(response, "index")
+    try:
+        payload = json.loads(raw)
+        rows, total = payload["data"], payload["announceCount"]
+        if (isinstance(total, bool) or not isinstance(total, int) or total < 0
+                or not isinstance(rows, list) or len(rows) > min(total, 30)
+                or (total and not rows)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise AnnouncementEvidenceError("announcement_index_invalid_payload") from None
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        attachment = _SZSE_PDF_PATH.fullmatch(str(row.get("attachPath") or ""))
+        published = str(row.get("publishTime") or "")
+        try:
+            published_day = datetime.fromisoformat(published).date().isoformat()
+        except ValueError:
+            continue
+        if (row.get("secCode") != [code] or not attachment or attachment["date"] != published_day
+                or not start <= published_day <= end or not str(row.get("title") or "").strip()):
+            continue
+        result.append({"代码": code, "公告标题": row.get("title"), "公告时间": published,
+                       "公告链接": f"https://{SZSE_ANNOUNCEMENT_HOST}{attachment[0]}"})
+    return {"rows": result, "query": {"source": url, "symbol": code, "from": start, "to": end,
+            "page": 1, "page_size": 30, "total_announcements": total, "returned_rows": len(result),
+            "has_more": total > len(rows), "coverage": "latest_page_sample"}}
+
+
 def recent_valuation(frame: Any, now: datetime, max_age_days: int, fields: dict[str, str]) -> dict:
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return {}
@@ -299,11 +353,16 @@ def announcement_excerpt(url: str, code: str, name: str) -> dict:
 
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in {
-        "static.cninfo.com.cn", "www.cninfo.com.cn", "www.hkexnews.hk"
+        "static.cninfo.com.cn", "www.cninfo.com.cn", "www.hkexnews.hk", SZSE_ANNOUNCEMENT_HOST
     } or parsed.username or parsed.password or parsed.port not in (None, 443):
         raise AnnouncementEvidenceError("untrusted_announcement_document")
+    if parsed.hostname == SZSE_ANNOUNCEMENT_HOST and (
+        not _SZSE_PDF_PATH.fullmatch(parsed.path) or parsed.query or parsed.fragment
+    ):
+        raise AnnouncementEvidenceError("untrusted_announcement_document")
     record_isolated_phase("official_request_started")
-    with requests.get(url, stream=True, timeout=(1.5, 2), allow_redirects=False) as response:
+    timeout = (4, 4) if parsed.hostname == SZSE_ANNOUNCEMENT_HOST else (1.5, 2)
+    with requests.get(url, stream=True, timeout=timeout, allow_redirects=False) as response:
         data = _official_body(response, "document")
         if not data.startswith(b"%PDF"):
             raise AnnouncementEvidenceError("announcement_not_pdf")

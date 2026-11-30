@@ -44,12 +44,13 @@ from src.services.hk_connect_membership import SOURCE as HK_MEMBERSHIP_SOURCE
 from src.services.hkex_daily_quotes import SOURCE as HKEX_CLOSE_SOURCE
 from src.services.market_scan_research import has_announcement_excerpt, meaningful
 from src.services.research_execution import ResearchCallError, run_isolated
-from src.services.tencent_market_snapshot import HK_QUOTE_FRESHNESS_SECONDS
+from src.services.tencent_market_snapshot import HK_CLOSE_CONFIRMATION_SOURCE, HK_QUOTE_FRESHNESS_SECONDS
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 HK_CLOSE_DAILY_SOURCE = "akshare.stock_hk_hist"
 HK_CLOSE_DAILY_BUDGET_SECONDS = 30.0
+HK_CLOSE_CONFIRMATION_BUDGET_SECONDS = 65.0
 HK_CLOSE_MEMBERSHIP_BUDGET_SECONDS = 35.0
 HK_CLOSE_DAILY_MAX_REQUESTS = 20
 HK_CLOSE_DAILY_REQUEST_SECONDS = 4.0
@@ -1418,6 +1419,8 @@ class MarketScanService:
         hk_close_daily_loader: Optional[Callable[[str, date], pd.DataFrame]] = None,
         hk_close_membership_loader: Optional[Callable[[date], set[str]]] = None,
         hk_close_bulk_loader: Optional[Callable[[date, set[str]], dict]] = None,
+        hk_close_confirmation_loader: Optional[Callable[[date, set[str]], dict]] = None,
+        hk_gap_snapshot_loader: Optional[MembershipSnapshotLoader] = None,
         config: Optional[MarketScanConfig] = None,
         clock: Clock = _now_shanghai,
         sleeper: Sleeper = time.sleep,
@@ -1430,6 +1433,8 @@ class MarketScanService:
         self.hk_close_daily_loader = hk_close_daily_loader
         self.hk_close_membership_loader = hk_close_membership_loader
         self.hk_close_bulk_loader = hk_close_bulk_loader
+        self.hk_close_confirmation_loader = hk_close_confirmation_loader
+        self.hk_gap_snapshot_loader = hk_gap_snapshot_loader
         self.history_loader = history_loader
         self.qwen_reviewer = qwen_reviewer
         self.deepseek_reviewer = deepseek_reviewer
@@ -1677,6 +1682,8 @@ class MarketScanService:
                 # Quote retries can exhaust the snapshot stage. Reserve a separate,
                 # bounded close window inside the existing whole-scan deadline.
                 bulk_budget = HKEX_CLOSE_BUDGET_SECONDS if self.hk_close_bulk_loader is not None else 0.0
+                if self.hk_close_confirmation_loader is not None:
+                    bulk_budget += HK_CLOSE_CONFIRMATION_BUDGET_SECONDS
                 self._begin_stage(
                     "hk_close_official",
                     HK_CLOSE_MEMBERSHIP_BUDGET_SECONDS + bulk_budget + HK_CLOSE_DAILY_BUDGET_SECONDS,
@@ -1888,14 +1895,43 @@ class MarketScanService:
     def _supplement_hk_membership_quotes(
         self, frame: pd.DataFrame, membership_codes: set[str], now: datetime,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """Try the full-market backup once, filling only verified fresh gaps."""
+        """Fill only verified fresh gaps, preferring a targeted quote to pagination."""
         coverage = _hk_snapshot_coverage(frame, membership_codes)
         missing = coverage["missing_codes"]
-        loader = self.hk_all_snapshot_loader
+        gap_loader = self.hk_gap_snapshot_loader
+        if gap_loader is not None and missing and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10):
+            frame, targeted = self._recover_hk_snapshot_gaps(
+                frame, missing, now, lambda: gap_loader(missing),
+                "is_connect_universe", "hk_gap_snapshot_loader", coverage["covered_count"],
+            )
+            after_targeted = _hk_snapshot_coverage(frame, membership_codes)
+            frame, recovery = self._recover_hk_snapshot_gaps(
+                frame, after_targeted["missing_codes"], now, self.hk_all_snapshot_loader,
+                "is_full_hk_universe", "hk_all_snapshot_loader", after_targeted["covered_count"],
+            )
+            if not recovery:
+                return frame, targeted
+            recovery["targeted"] = targeted
+            recovery["initial_covered_count"] = targeted["initial_covered_count"]
+            recovery["requested_count"] = len(missing)
+            recovery["source"] = "+".join(dict.fromkeys(
+                result["source"] for result in (targeted, recovery) if result["recovered"]
+            ))
+            recovery["recovered"] = {**targeted["recovered"], **recovery["recovered"]}
+            return frame, recovery
+        return self._recover_hk_snapshot_gaps(
+            frame, missing, now, self.hk_all_snapshot_loader, "is_full_hk_universe", "hk_all_snapshot_loader",
+            coverage["covered_count"],
+        )
+
+    def _recover_hk_snapshot_gaps(
+        self, frame: pd.DataFrame, missing: Sequence[str], now: datetime,
+        loader: Optional[SnapshotLoader], proof_flag: str, provider: str, covered_count: int,
+    ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         if not missing or loader is None:
             return frame, {}
         recovery: Dict[str, Any] = {
-            "initial_covered_count": coverage["covered_count"],
+            "initial_covered_count": covered_count,
             "requested_count": len(missing),
             "source": "",
             "recovered": {},
@@ -1906,11 +1942,11 @@ class MarketScanService:
                 loader,
                 timeout_seconds=self.config.snapshot_provider_timeout_seconds,
                 item_or_symbol=f"{len(missing)}_missing_connect_symbols",
-                provider=getattr(loader, "__name__", "hk_all_snapshot_loader"),
+                provider=provider,
             )
             rows, metadata = _coerce_snapshot_payload(raw, now=now)
-            if not metadata.get("is_full_hk_universe"):
-                raise MarketScanError("HK quote fallback did not prove full-market coverage")
+            if not metadata.get(proof_flag):
+                raise MarketScanError("HK quote fallback did not prove requested market coverage")
         except Exception as exc:  # A failed supplement must keep the fresh targeted rows.
             if isinstance(exc, MarketScanDeadlineExceeded) and exc.scope == "total":
                 raise
@@ -2293,6 +2329,8 @@ class MarketScanService:
         assert loader is not None
         try:
             bulk_budget = HKEX_CLOSE_BUDGET_SECONDS if self.hk_close_bulk_loader is not None else 0.0
+            if self.hk_close_confirmation_loader is not None:
+                bulk_budget += HK_CLOSE_CONFIRMATION_BUDGET_SECONDS
             budget, _ = self._remaining_call_budget(bulk_budget + HK_CLOSE_DAILY_BUDGET_SECONDS)
         except MarketScanDeadlineExceeded as exc:
             if exc.scope == "total":
@@ -2314,6 +2352,33 @@ class MarketScanService:
                     diagnostics["source"] = HKEX_CLOSE_SOURCE
                 missing = [code for code in missing if code not in bulk["rows"]
                            and code not in bulk["suspended"]]
+        if missing and self.hk_close_confirmation_loader is not None:
+            clock_budget = min(HK_CLOSE_CONFIRMATION_BUDGET_SECONDS,
+                               deadline - self.monotonic() - HK_CLOSE_DAILY_BUDGET_SECONDS)
+            if clock_budget > 0:
+                try:
+                    confirmed = run_isolated(
+                        lambda: self.hk_close_confirmation_loader(trade_date, set(missing)),
+                        clock_budget,
+                    )
+                except ResearchCallError as exc:
+                    diagnostics["closing_snapshot_confirmation"] = {"error": exc.error_class}
+                else:
+                    admitted = {code: row for code, row in confirmed["rows"].items()
+                                if code in missing and row.get("trade_date") == trade_date.isoformat()}
+                    diagnostics["closing_snapshot_confirmation"] = {
+                        "requested_count": len(missing), "recovered_count": len(admitted),
+                        "tencent_count": confirmed["tencent_count"], "sina_count": confirmed["sina_count"],
+                        "provider_errors": confirmed["provider_errors"],
+                    }
+                    if admitted:
+                        diagnostics["source"] = (
+                            f"{HKEX_CLOSE_SOURCE}+{HK_CLOSE_CONFIRMATION_SOURCE}"
+                            if diagnostics["source"] == HKEX_CLOSE_SOURCE else HK_CLOSE_CONFIRMATION_SOURCE
+                        )
+                        for code, row in admitted.items():
+                            diagnostics["recovered"][code] = dict(row, name=names.get(code) or row["name"])
+                        missing = [code for code in missing if code not in admitted]
         deadline = min(deadline, self.monotonic() + HK_CLOSE_DAILY_BUDGET_SECONDS)
         for code in missing[:HK_CLOSE_DAILY_MAX_REQUESTS]:
             remaining = deadline - self.monotonic()
@@ -2352,8 +2417,8 @@ class MarketScanService:
             ):
                 diagnostics["attempts"][code] = "invalid_close_fields"
                 continue
-            if diagnostics["source"] == HKEX_CLOSE_SOURCE:
-                diagnostics["source"] = f"{HKEX_CLOSE_SOURCE}+{HK_CLOSE_DAILY_SOURCE}"
+            if HK_CLOSE_DAILY_SOURCE not in diagnostics["source"]:
+                diagnostics["source"] += f"+{HK_CLOSE_DAILY_SOURCE}"
             diagnostics["attempts"][code] = "recovered"
             diagnostics["recovered"][code] = {
                 "code": code, "name": names.get(code) or code, "price": price,

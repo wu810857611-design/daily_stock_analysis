@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib import request
 from zoneinfo import ZoneInfo
@@ -13,8 +15,11 @@ from zoneinfo import ZoneInfo
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PRIMARY_ENDPOINT = "https://qt.gtimg.cn/q="
 ALTERNATE_ENDPOINT = "https://web.sqt.gtimg.cn/q="
+SINA_HK_ENDPOINT = "https://hq.sinajs.cn/list="
+HK_CLOSE_CONFIRMATION_SOURCE = "tencent+sina.hk_closing_snapshots"
 HK_QUOTE_FRESHNESS_SECONDS = 90.0
 _RECORD = re.compile(r'v_((?:r_)?[A-Za-z0-9]+)="([^"]*)"')
+_SINA_RECORD = re.compile(r'var hq_str_rt_hk([0-9]{5})="([^"]*)"')
 
 
 def _number(value: Any) -> Optional[float]:
@@ -22,7 +27,7 @@ def _number(value: Any) -> Optional[float]:
         parsed = float(value)
     except (TypeError, ValueError):
         return None
-    return parsed
+    return parsed if math.isfinite(parsed) else None
 
 
 def _symbol_to_provider(symbol: str) -> str:
@@ -59,6 +64,7 @@ def _parse_payload(
     *,
     now: datetime,
     freshness_seconds: float,
+    closing: bool = False,
 ) -> Dict[str, Mapping[str, Any]]:
     expected = set(requested)
     parsed: Dict[str, Mapping[str, Any]] = {}
@@ -67,7 +73,7 @@ def _parse_payload(
         if not symbol or symbol not in expected:
             continue
         fields = raw_fields.split("~")
-        if provider_symbol.lower().startswith("r_hk") and (
+        if (closing or provider_symbol.lower().startswith("r_hk")) and (
             len(fields) < 76 or fields[2] != symbol[2:] or fields[75] != "HKD"
         ):
             continue
@@ -79,10 +85,9 @@ def _parse_payload(
         timestamp = _provider_time(fields[30] if len(fields) > 30 else None)
         if timestamp is None or price is None or price <= 0:
             continue
-        age_seconds = (now.astimezone(SHANGHAI_TZ) - timestamp).total_seconds()
-        if not -30.0 <= age_seconds <= freshness_seconds:
+        if not _eligible_time(timestamp, now, freshness_seconds, closing):
             continue
-        if volume is None or volume <= 0 or turnover is None or turnover <= 0:
+        if not _eligible_turnover(volume, turnover, closing):
             continue
         parsed[symbol] = {
             "code": symbol,
@@ -97,6 +102,20 @@ def _parse_payload(
     return parsed
 
 
+def _eligible_time(timestamp: datetime, now: datetime, freshness_seconds: float, closing: bool) -> bool:
+    local = now.astimezone(SHANGHAI_TZ)
+    if closing:
+        close = local.replace(hour=16, minute=10, second=0, microsecond=0)
+        return local >= close and close.replace(minute=0) <= timestamp <= close
+    return -30.0 <= (local - timestamp).total_seconds() <= freshness_seconds
+
+
+def _eligible_turnover(volume: Optional[float], amount: Optional[float], closing: bool) -> bool:
+    return volume is not None and amount is not None and (
+        (volume > 0 and amount > 0) or (closing and volume == amount == 0)
+    )
+
+
 def load_fresh_hk_membership_snapshot(
     symbols: Sequence[str],
     *,
@@ -106,6 +125,7 @@ def load_fresh_hk_membership_snapshot(
     chunk_size: int = 50,
     opener: Callable[..., Any] = request.urlopen,
     endpoints: Sequence[str] = (PRIMARY_ENDPOINT, ALTERNATE_ENDPOINT),
+    closing: bool = False,
 ) -> Mapping[str, Any]:
     """Fetch fresh quotes for a cached, independently verified HK Connect set.
 
@@ -150,6 +170,7 @@ def load_fresh_hk_membership_snapshot(
                     unresolved,
                     now=fetched_at,
                     freshness_seconds=freshness_seconds,
+                    closing=closing,
                 )
             except Exception as exc:  # noqa: BLE001 - bounded provider fallback.
                 provider_errors.append(f"{route}:{type(exc).__name__}:{exc}")
@@ -185,3 +206,86 @@ def load_fresh_hk_membership_snapshot(
         "fresh_count": len(records),
         "is_connect_universe": True,
     }
+
+
+def load_sina_hk_membership_snapshot(
+    symbols: Sequence[str], *, now: Optional[datetime] = None,
+    closing: bool = False, opener: Callable[..., Any] = request.urlopen,
+) -> Mapping[str, Any]:
+    """Read only the supplied HK symbols from Sina's timestamped HK quote route."""
+    codes = sorted({code for code in symbols if re.fullmatch(r"HK[0-9]{5}", code)})
+    rows = []
+    errors = []
+    for offset in range(0, len(codes), 50):
+        batch = {code[2:] for code in codes[offset:offset + 50]}
+        query = ",".join(f"rt_hk{code}" for code in sorted(batch))
+        outgoing = request.Request(SINA_HK_ENDPOINT + query, headers={
+            "Referer": "https://finance.sina.com.cn/",
+            "User-Agent": "Mozilla/5.0",
+        })
+        try:
+            with opener(outgoing, timeout=5) as response:
+                payload = response.read(128 * 1024).decode("gb18030", errors="replace")
+        except (OSError, ValueError) as exc:
+            errors.append(f"{type(exc).__name__}:{exc}")
+            continue
+        sampled_at = now or datetime.now(SHANGHAI_TZ)
+        seen = set()
+        for code, payload_row in _SINA_RECORD.findall(payload):
+            fields = payload_row.split(",")
+            if code not in batch or code in seen or len(fields) < 19:
+                continue
+            stamp = _provider_time(fields[17] + fields[18])
+            price, change, amount, volume = (_number(fields[i]) for i in (6, 8, 11, 12))
+            if (stamp is None or not _eligible_time(stamp, sampled_at, HK_QUOTE_FRESHNESS_SECONDS, closing)
+                    or stamp > sampled_at
+                    or price is None or price <= 0 or change is None
+                    or not _eligible_turnover(volume, amount, closing)):
+                continue
+            seen.add(code)
+            rows.append({"code": f"HK{code}", "name": fields[1], "price": price, "change_pct": change,
+                         "volume": volume, "amount": amount, "is_connect": True,
+                         "provider_timestamp": stamp.isoformat(timespec="seconds")})
+    return {"records": rows, "source": "sina.hk_membership_batch", "is_connect_universe": True,
+            "fetched_at": (now or datetime.now(SHANGHAI_TZ)).isoformat(timespec="seconds"),
+            "provider_errors": errors}
+
+
+def load_confirmed_hk_closes(trade_date: date, symbols: set[str]) -> dict:
+    """Admit a close only when both post-auction providers agree on the final tranche."""
+    now = datetime.now(SHANGHAI_TZ)
+    if now.date() != trade_date or (now.hour, now.minute) < (16, 10):
+        raise ValueError("HK closing snapshots require a same-day post-auction fetch")
+    codes = sorted(symbols)
+    batches = [codes[i:i+50] for i in range(0, len(codes), 50)]
+    sources = (load_fresh_hk_membership_snapshot, load_sina_hk_membership_snapshot)
+    results = [{}, {}]
+    errors = []
+
+    def read(index: int, batch: list[str]):
+        loader = sources[index]
+        try:
+            response = loader(batch, now=now, closing=True)
+        except RuntimeError as exc:
+            return index, [], [f"{loader.__name__}:{exc}"]
+        return index, response["records"], response["provider_errors"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = [pool.submit(read, index, batch) for batch in batches for index in range(2)]
+        for future in requests:
+            index, quotes, provider_errors = future.result()
+            results[index].update({row["code"]: row for row in quotes})
+            errors.extend(provider_errors)
+
+    tencent, sina = results
+    rows = {}
+    for code, row in tencent.items():
+        peer = sina.get(code)
+        if (peer and abs((datetime.fromisoformat(peer["provider_timestamp"])
+                         - datetime.fromisoformat(row["provider_timestamp"])).total_seconds()) <= 2
+                and peer["price"] == row["price"] and peer["volume"] == row["volume"]
+                and abs(peer["amount"] - row["amount"]) <= 0.01
+                and row["change_pct"] is not None):
+            rows[code] = dict(row, source=HK_CLOSE_CONFIRMATION_SOURCE, trade_date=trade_date.isoformat(),
+                              confirming_provider_timestamp=peer["provider_timestamp"])
+    return {"rows": rows, "tencent_count": len(tencent), "sina_count": len(sina), "provider_errors": errors}

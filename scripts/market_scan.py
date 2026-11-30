@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.pushplus_notify import send_markdown  # noqa: E402
 from src.services.hk_connect_membership import load_membership as load_hk_close_membership  # noqa: E402
 from src.services.hkex_daily_quotes import load_daily_quotes as load_hkex_daily_quotes  # noqa: E402
+from src.services.tencent_market_snapshot import load_confirmed_hk_closes, load_sina_hk_membership_snapshot  # noqa: E402
 from src.services.market_scan_service import (  # noqa: E402
     MARKET_A,
     MARKET_HK,
@@ -1277,6 +1278,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hk_membership_snapshot_loader=default_hk_membership_snapshot_loader,
         hk_close_membership_loader=load_hk_close_membership if args.slot == "close" else None,
         hk_close_bulk_loader=load_hkex_daily_quotes if args.slot == "close" else None,
+        hk_close_confirmation_loader=load_confirmed_hk_closes if args.slot == "close" else None,
+        hk_gap_snapshot_loader=load_sina_hk_membership_snapshot,
         hk_close_daily_loader=default_hk_close_daily_loader if args.slot == "close" else None,
         history_loader=default_history_loader,
         qwen_reviewer=build_litellm_reviewer("qwen"),
