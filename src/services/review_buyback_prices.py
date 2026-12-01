@@ -31,6 +31,7 @@ _DATE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]?|(\d{4})-(\d{2
 _SHARES = re.compile(rf"(?:回购|购回)(?:了|股份|股票|公司股份)?\s*({_NUMBER})\s*([万亿]?)股")
 _COST = re.compile(rf"(?:斥资|耗资|(?:回购)?总(?:代价|金额)|回购金额)\s*(?:为|达)?\s*({_NUMBER})\s*([万亿]?)\s*({_CCY})", re.I)
 _BUYBACK = re.compile(r"回购|购回")
+_CUMULATIVE = re.compile(r"(?:截至|截止至?)(?=\s*\d)|累计")
 _PLANNED = re.compile(r"(?:拟|计划|建议|假设|预计|打算|考虑)(?:以.{0,24}?)?(?:回购|购回)|(?:回购|购回)(?:授权|计划|方案|预案)")
 # Separate a later plan from an already reported fill in the same sentence.
 _BREAK = re.compile(r"[。！？!?；;\n]+|,(?=[^,]{0,20}(?:" + _PLANNED.pattern +
@@ -41,6 +42,13 @@ _FOLLOWUP = re.compile(r"^(?:其中|本次|其)?\s*(?:每股|最低|最高|平�
 _OTHER_SUBJECT = re.compile(r"子公司|母公司|控股股东|供应商|同行|竞争对手|其他公司|另(?:有|一家|据)|相比|分别|多家公司")
 _ROLES = ("low", "high", "average")
 _TRANSLATE = str.maketrans("購價幣萬億總為區間於約數額", "购价币万亿总为区间于约数额")
+_FF305_SECTION = re.compile(r"B\.\s*(?:贖回|赎回)/购回股份\s*\([^\n]*尚未[註注][銷销][^\n]*\)")
+_FF305_DATE = r"\d{4}年\d{1,2}月\d{1,2}日"
+_FF305_EVENT = re.compile(
+    rf"(\d+)\)\.\s*股份于({_FF305_DATE})购回但尚未[註注][銷销]"
+    rf"\s*(?:變動|变动)日期\s*({_FF305_DATE})\s*"
+)
+_FF305_PRICE = re.compile(r"\s*[\d,]+\s+\d+(?:\.\d+)?\s*%\s+HKD\s+(\d+(?:\.\d+)?)\s*")
 
 
 def _normalize(value: Any) -> str:
@@ -127,6 +135,38 @@ def _day_of_source(text: str, published: str):
     return None
 
 
+def _hk_disclosed_averages(text: str, published: str) -> list[tuple[str, float]]:
+    """Read the date and price columns in a complete FF305 Part B page."""
+    section = _FF305_SECTION.search(text)
+    if not section or "FF305" not in text[:section.start()]:
+        return []
+    # A page footer separates Part B's heading from the continuation rows.
+    page = text[section.end():].split("\f", 2)
+    if len(page) < 2 or not re.fullmatch(r"\s*%?\s*(?:[\d,]+\s+)*第\s*\d+\s*頁\s*共\s*\d+\s*頁\s*v\s*[\d.]+\s*", page[0]):
+        return []
+    events, separator, cells = page[1].partition("FF305")
+    if not separator:
+        return []
+    rows = cells.split("第", 1)
+    if len(rows) != 2 or not re.fullmatch(r"\s*\d+\s*頁\s*共\s*\d+\s*頁\s*v\s*[\d.]+\s*", rows[1]):
+        return []
+    entries = list(_FF305_EVENT.finditer(events))
+    prices = list(_FF305_PRICE.finditer(rows[0]))
+    if (not entries or len(entries) != len(prices) or _FF305_EVENT.sub("", events).strip()
+            or _FF305_PRICE.sub("", rows[0]).strip()):
+        return []
+    averages = []
+    for ordinal, (entry, price) in enumerate(zip(entries, prices), 1):
+        day = _day_of_source(entry[2], published)
+        value = _price(price[1])
+        if (not day or value is None or int(entry[1]) != ordinal or entry[2] != entry[3]
+                or (averages and day <= averages[-1][0])):
+            return []
+        # FF305 Note 4 calls for the volume-weighted price per share.
+        averages.append((day, float(value)))
+    return averages
+
+
 def _issuer_news(title: str, name: str, code: str) -> bool:
     # Match the actual subject before the event, not a supplier or a name
     # appearing in the article's market comparison.
@@ -189,8 +229,9 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
     for official, text, published in _evidence_rows(candidate):
         if not _BUYBACK.search(text):
             continue
-        # An unlabelled table spanning dates/currencies cannot prove the
-        # endpoint of a daily buyback range.
+        if official and str(candidate.get("code", "")).startswith("HK"):
+            for day, average in _hk_disclosed_averages(text, published):
+                observations[day, "HKD"]["average", True].add(average)
         day = _day_of_source(text, published)
         currencies = {_currency(c) for c in re.findall(_CCY, text, re.I) if c != "元"}
         if not currencies and not str(candidate.get("code", "")).startswith("HK") and "元" in text:
@@ -198,13 +239,18 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
         if not day or len(currencies) != 1:
             continue
         key = day, currencies.pop()
+        if official:
+            # PDF line breaks are layout, not separate execution clauses.
+            text = re.sub(r"(?<=[\u3400-\u9fff])\n(?=[\u3400-\u9fff])", "", text).replace("\n", " ")
         for sentence in _execution_sentences(text):
+            if _CUMULATIVE.search(sentence):
+                continue
             for role, literal, unit, _ in _roles(sentence):
                 value = _price(literal)
                 if value is not None and (not unit or unit == "元" or _currency(unit) == key[1]):
                     observations[key][role, official].add(float(value))
             shares, costs = list(_SHARES.finditer(sentence)), list(_COST.finditer(sentence))
-            if len(shares) == len(costs) == 1 and not re.search(r"累计|授权|约|逾|超过|近\d", sentence):
+            if len(shares) == len(costs) == 1 and not re.search(r"授权|约|逾|超过|近\d", sentence):
                 quantity, cost = _magnitude(shares[0]), _magnitude(costs[0])
                 if quantity > 0 and cost > 0 and math.isfinite(cost / quantity):
                     observations[key]["derived_average", official].add(cost / quantity)
@@ -224,6 +270,20 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
                     break
         rows.append(row)
     return rows
+
+
+def review_buyback_excerpt(excerpt: str) -> str:
+    """Hide cumulative price figures from daily review while retaining the event."""
+    def redact(paragraph: re.Match) -> str:
+        body = paragraph[0]
+        if not _BUYBACK.search(_normalize(body).replace("\n", "")):
+            return body
+        return _SCALAR.sub(lambda price: price[0].replace(price["value"], "〔累计价〕", 1),
+                           _RANGE.sub("价格区间〔累计价〕", body))
+
+    # Supplied PDF paragraphs can wrap midword or midlabel. Leave other
+    # sentences and the original archived disclosure untouched.
+    return re.sub(r"(?:截至|截止至?|累计)\s*\d[^。！？；]*?(?=[。！？；]|\Z)", redact, excerpt)
 
 
 def buyback_price_errors(text: str, field: str, records: list[dict], as_of: str = "") -> list[dict]:

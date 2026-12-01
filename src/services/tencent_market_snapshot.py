@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -65,6 +66,7 @@ def _parse_payload(
     now: datetime,
     freshness_seconds: float,
     closing: bool = False,
+    rejection_counts: Optional[Counter] = None,
 ) -> Dict[str, Mapping[str, Any]]:
     expected = set(requested)
     parsed: Dict[str, Mapping[str, Any]] = {}
@@ -76,6 +78,8 @@ def _parse_payload(
         if (closing or provider_symbol.lower().startswith("r_hk")) and (
             len(fields) < 76 or fields[2] != symbol[2:] or fields[75] != "HKD"
         ):
+            if rejection_counts is not None:
+                rejection_counts["invalid_identity_or_currency"] += 1
             continue
         price = _number(fields[3] if len(fields) > 3 else None)
         change_pct = _number(fields[32] if len(fields) > 32 else None)
@@ -83,11 +87,13 @@ def _parse_payload(
         # HK field 37 is turnover in HKD, unlike the A-share ten-thousand unit.
         turnover = _number(fields[37] if len(fields) > 37 else None)
         timestamp = _provider_time(fields[30] if len(fields) > 30 else None)
-        if timestamp is None or price is None or price <= 0:
-            continue
-        if not _eligible_time(timestamp, now, freshness_seconds, closing):
-            continue
-        if not _eligible_turnover(volume, turnover, closing):
+        reason = _time_rejection(timestamp, now, freshness_seconds, closing)
+        if not reason and (price is None or price <= 0 or change_pct is None
+                           or not _eligible_turnover(volume, turnover, closing)):
+            reason = "invalid_quote_values"
+        if reason:
+            if rejection_counts is not None:
+                rejection_counts[reason] += 1
             continue
         parsed[symbol] = {
             "code": symbol,
@@ -102,12 +108,18 @@ def _parse_payload(
     return parsed
 
 
-def _eligible_time(timestamp: datetime, now: datetime, freshness_seconds: float, closing: bool) -> bool:
+def _time_rejection(timestamp: Optional[datetime], now: datetime, freshness_seconds: float, closing: bool) -> str:
+    if timestamp is None:
+        return "missing_or_invalid_timestamp"
     local = now.astimezone(SHANGHAI_TZ)
     if closing:
         close = local.replace(hour=16, minute=10, second=0, microsecond=0)
-        return local >= close and close.replace(minute=0) <= timestamp <= close
-    return -30.0 <= (local - timestamp).total_seconds() <= freshness_seconds
+        return "" if local >= close and close.replace(minute=0) <= timestamp <= close else "outside_close_window"
+    if timestamp > local:
+        return "future_timestamp"
+    if timestamp.date() != local.date() or (local - timestamp).total_seconds() > freshness_seconds:
+        return "stale_timestamp"
+    return ""
 
 
 def _eligible_turnover(volume: Optional[float], amount: Optional[float], closing: bool) -> bool:
@@ -133,7 +145,6 @@ def load_fresh_hk_membership_snapshot(
     owned by the caller and this function never expands the supplied universe.
     """
 
-    fetched_at = now or datetime.now(SHANGHAI_TZ)
     canonical = sorted(
         {
             f"HK{str(symbol).strip().upper().removeprefix('HK').zfill(5)}"
@@ -165,12 +176,15 @@ def load_fresh_hk_membership_snapshot(
             try:
                 with opener(outgoing, timeout=timeout_seconds) as response:
                     payload = response.read().decode("gbk", errors="replace")
+                sampled_at = now or datetime.now(SHANGHAI_TZ)
+                rejection_counts = Counter()
                 parsed = _parse_payload(
                     payload,
                     unresolved,
-                    now=fetched_at,
+                    now=sampled_at,
                     freshness_seconds=freshness_seconds,
                     closing=closing,
+                    rejection_counts=rejection_counts,
                 )
             except Exception as exc:  # noqa: BLE001 - bounded provider fallback.
                 provider_errors.append(f"{route}:{type(exc).__name__}:{exc}")
@@ -186,11 +200,22 @@ def load_fresh_hk_membership_snapshot(
                     "requested_keys": query.split(","),
                     "requested": len(unresolved),
                     "fresh": len(parsed),
+                    "rejection_counts": dict(rejection_counts),
                     "failed": False,
                 }
             )
             unresolved = [symbol for symbol in unresolved if symbol not in parsed]
 
+    fetched_at = now or datetime.now(SHANGHAI_TZ)
+    previously_fresh = len(records)
+    if not closing:
+        records = {
+            code: row for code, row in records.items()
+            if not _time_rejection(
+                _provider_time(row["provider_timestamp"]), fetched_at, freshness_seconds, closing=False,
+            )
+        }
+    expired_during_batch = previously_fresh - len(records)
     if not records:
         detail = "; ".join(provider_errors) or "no fresh timestamped quotes"
         raise RuntimeError(f"Tencent HK membership quote fallback unavailable: {detail}")
@@ -204,6 +229,7 @@ def load_fresh_hk_membership_snapshot(
         "route_stats": route_stats,
         "requested_count": len(canonical),
         "fresh_count": len(records),
+        "expired_during_batch_count": expired_during_batch,
         "is_connect_universe": True,
     }
 
@@ -216,6 +242,7 @@ def load_sina_hk_membership_snapshot(
     codes = sorted({code for code in symbols if re.fullmatch(r"HK[0-9]{5}", code)})
     rows = []
     errors = []
+    rejection_counts: Counter = Counter()
     for offset in range(0, len(codes), 50):
         batch = {code[2:] for code in codes[offset:offset + 50]}
         query = ",".join(f"rt_hk{code}" for code in sorted(batch))
@@ -237,10 +264,12 @@ def load_sina_hk_membership_snapshot(
                 continue
             stamp = _provider_time(fields[17] + fields[18])
             price, change, amount, volume = (_number(fields[i]) for i in (6, 8, 11, 12))
-            if (stamp is None or not _eligible_time(stamp, sampled_at, HK_QUOTE_FRESHNESS_SECONDS, closing)
-                    or stamp > sampled_at
-                    or price is None or price <= 0 or change is None
-                    or not _eligible_turnover(volume, amount, closing)):
+            reason = _time_rejection(stamp, sampled_at, HK_QUOTE_FRESHNESS_SECONDS, closing)
+            if not reason and (price is None or price <= 0 or change is None
+                               or not _eligible_turnover(volume, amount, closing)):
+                reason = "invalid_quote_values"
+            if reason:
+                rejection_counts[reason] += 1
                 continue
             seen.add(code)
             rows.append({"code": f"HK{code}", "name": fields[1], "price": price, "change_pct": change,
@@ -248,7 +277,7 @@ def load_sina_hk_membership_snapshot(
                          "provider_timestamp": stamp.isoformat(timespec="seconds")})
     return {"records": rows, "source": "sina.hk_membership_batch", "is_connect_universe": True,
             "fetched_at": (now or datetime.now(SHANGHAI_TZ)).isoformat(timespec="seconds"),
-            "provider_errors": errors}
+            "provider_errors": errors, "rejection_counts": dict(rejection_counts)}
 
 
 def load_confirmed_hk_closes(trade_date: date, symbols: set[str]) -> dict:

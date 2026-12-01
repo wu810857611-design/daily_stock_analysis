@@ -835,6 +835,7 @@ def test_tencent_hk_membership_fallback_uses_alternate_route() -> None:
         "requested_keys": ["r_hk00700"],
         "requested": 1,
         "fresh": 1,
+        "rejection_counts": {},
         "failed": False,
     }
 
@@ -919,6 +920,7 @@ def test_hk_cached_membership_keeps_fresh_targeted_quotes_when_gap_backup_fails(
 @pytest.mark.parametrize(("age", "amount", "initially_full", "recovers"), [
     (90, 1000, False, True),
     (91, 1000, False, False),
+    (-1, 1000, False, False),
     (-31, 1000, False, False),
     (None, 1000, False, False),
     (10, 0, False, False),
@@ -976,6 +978,9 @@ def test_hk_partial_tencent_only_supplements_missing_verified_members(
         assert gap["source"] == "sina" and gap["requested_count"] == 1
         assert gap["remaining_missing_count"] == (0 if recovers else 1)
         assert bool(gap["recovered"]) is recovers
+        assert gap["future_timestamp_count"] == int(age is not None and age < 0)
+        assert gap["stale_timestamp_count"] == int(age is not None and age > 90)
+        assert gap["invalid_timestamp_count"] == int(age is None)
 
 
 def test_hk_gap_targets_only_missing_codes_before_full_market_fallback(tmp_path):

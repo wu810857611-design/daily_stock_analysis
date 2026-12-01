@@ -42,6 +42,30 @@ def test_live_key_runs_through_both_real_parsers_with_original_time_and_price_ga
         assert scan['HK00981']['amount'] == 76_580_520
 
 
+def test_scan_rejects_even_a_one_second_future_quote():
+    assert not _parse_payload(record(age=-1), ['HK00981'], now=NOW, freshness_seconds=90)
+
+
+def test_tencent_membership_uses_each_response_clock_and_discards_quotes_aged_during_fetch(monkeypatch):
+    end = NOW + timedelta(seconds=97)
+    clocks = iter((NOW, end, end))
+
+    class ResponseClock(datetime):
+        @classmethod
+        def now(cls, _tz):
+            return next(clocks)
+
+    monkeypatch.setattr(snapshot, "datetime", ResponseClock)
+    replies = iter((record(age=0), record("r_hk00982", code="00982", age=-95)))
+    result = load_fresh_hk_membership_snapshot(
+        ["HK00981", "HK00982"], endpoints=("https://example.test/q=",), chunk_size=1,
+        opener=lambda *_args, **_kwargs: Response(next(replies)),
+    )
+    assert [row["code"] for row in result["records"]] == ["HK00982"]
+    assert result["expired_during_batch_count"] == 1
+    assert result["fetched_at"] == end.isoformat()
+
+
 @pytest.mark.parametrize('key,code', [('r_hk00981', '01347'), ('r_hk00981', ''),
                                     ('r_sh00981', '00981'), ('x_r_hk00981', '00981')])
 def test_new_namespace_requires_matching_full_provider_code_and_hk_market(key, code):

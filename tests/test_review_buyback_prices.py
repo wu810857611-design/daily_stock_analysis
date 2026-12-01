@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scripts.market_scan import ReviewResponseError, _review_retry_feedback, build_litellm_reviewer
+from scripts.market_scan import ReviewResponseError, _review_input, _review_retry_feedback, build_litellm_reviewer
 from src.services.review_fact_consistency import fact_contract, numeric_facts, validate_review_facts
 from tests.test_market_scan_service import _install_review_completion, _review_response, _service
 
@@ -106,6 +106,87 @@ def test_formal_excerpt_overrides_conflicting_news_only_for_labelled_roles():
     listing = {**pdf, "body_excerpt_available": False}
     unlabeled_table = {**pdf, "excerpt": "11月17日回购股份\n11月18日回购股份\nHKD\n29.68\n29.70"}
     assert "buyback_prices" not in fact_contract(candidate([], [listing, unlabeled_table]))
+
+
+def test_cumulative_buyback_prices_are_kept_out_of_daily_contract_and_review_prompt():
+    pdf = {
+        "title": "网宿科技：关于回购公司股份的进展公告",
+        "published_date": "2026-12-01",
+        "body_excerpt_available": True,
+        "excerpt": "2026年11月，公司未实施股份回购。截至2026年11月30日，公司通过股份回\n"
+                   "购专用证券账户回购公司股份12,215,100股，最高成交价为15.146元/股，\n"
+                   "最低成交价为14.67元/股，成交总金额为182,903,125.45元。",
+    }
+    stock = {**candidate(announcements=[pdf]), "code": "300017", "name": "网宿科技",
+             "facts": {"official_announcements": {"items": [pdf]}}}
+    assert "buyback_prices" not in fact_contract(stock)
+    assert check(stock, "11月30日公司回购，成交价区间14.67–15.146元")[0]["error"] == "unsupported_buyback_price"
+    assert check(stock, "公司公告显示11月未实施回购。") == []
+    sent = _review_input(stock)
+    for item in (sent["research_evidence"]["announcements"]["items"][0], sent["facts"]["official_announcements"]["items"][0]):
+        assert "未实施股份回购" in item["excerpt"]
+        assert "15.146" not in item["excerpt"] and "14.67" not in item["excerpt"]
+    assert "15.146" in pdf["excerpt"]
+
+
+FF305 = """翌日披露報表
+FF305
+B. 贖回/購回股份 (擬註銷但截至期終結存日期尚未註銷) (註5及6)
+%
+0
+1,823,127,541
+第 1 頁 共 7 頁
+v
+1.3.0
+\f
+1). 股份於2026年11月30日購回但尚未註銷
+變動日期
+2026年11月30日
+2). 股份於2026年12月1日購回但尚未註銷
+變動日期
+2026年12月1日
+FF305
+80,500
+0.0044 %
+HKD
+140.2301
+97,000
+0.0053 %
+HKD
+141.6842
+第 2 頁 共 7 頁
+v
+1.3.0
+\f"""
+
+
+def test_ff305_disclosed_average_overrides_news_derived_average_for_the_same_trade_date():
+    pdf = {"title": "翌日披露报表", "published_date": "2026-12-01", "body_excerpt_available": True, "excerpt": FF305}
+    news = {
+        "title": "创科实业：11月30日斥资1128.85万港元回购80500股",
+        "published_date": "2026-12-01",
+    }
+    stock = {**candidate([news], [pdf]), "code": "HK00669", "name": "创科实业"}
+    assert fact_contract(stock)["buyback_prices"] == [
+        {"date": "2026-11-30", "currency": "HKD", "average": 140.2301},
+        {"date": "2026-12-01", "currency": "HKD", "average": 141.6842},
+    ]
+    assert check(stock, "11月30日回购均价140.2301港元，12月1日回购均价141.6842港元") == []
+    assert check(stock, "11月30日回购均价141.6842港元")[0]["error"] == "buyback_price_mismatch"
+    assert check(stock, "12月1日回购最高价141.6842港元")[0]["error"] == "unsupported_buyback_price"
+    assert check(stock, "12月1日回购均价141.6842美元")[0]["error"] == "unsupported_buyback_price"
+
+
+@pytest.mark.parametrize("body", [
+    FF305.replace("HKD\n140.2301", "140.2301"),
+    FF305.replace("2026年12月1日\nFF305", "2026年12月2日\nFF305"),
+    FF305.replace("2).", "3)."),
+    FF305.split("第 2 頁")[0],
+])
+def test_incomplete_or_misaligned_ff305_columns_supply_no_verifiable_average(body):
+    pdf = {"title": "翌日披露报表", "published_date": "2026-12-01", "body_excerpt_available": True, "excerpt": body}
+    stock = {**candidate(announcements=[pdf]), "code": "HK00669", "name": "创科实业"}
+    assert "buyback_prices" not in fact_contract(stock)
 
 
 @pytest.mark.parametrize("headline", ["乙公司：11月18日回购168万股", "小米集团供应商乙公司11月18日回购",

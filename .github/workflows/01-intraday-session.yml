@@ -817,6 +817,8 @@ jobs:
             reports/market_scan_watchdog_*.json
             reports/market_scan_subchain_*.json
             reports/market_scan_startup_restore.json
+            reports/reference_restore_before.json
+            reports/reference_restore_after.json
             reports/longbridge_oauth_*.json
             data/scheduler/claims/*.json
             data/intraday/session_state.json

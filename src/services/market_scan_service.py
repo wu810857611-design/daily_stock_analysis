@@ -1778,6 +1778,7 @@ class MarketScanService:
                 "hk_quote_requested_count": hk_metadata.get("requested_count"),
                 "hk_quote_fresh_count": hk_metadata.get("fresh_count"),
                 "hk_quote_route_stats": hk_metadata.get("route_stats") or [],
+                "hk_quote_expired_during_batch_count": int(hk_metadata.get("expired_during_batch_count") or 0),
                 "hk_quote_gap_recovery": hk_metadata.get("quote_gap_recovery") or {},
                 "hk_snapshot_coverage": hk_coverage,
                 "hk_close_daily_recovery": hk_daily_recovery,
@@ -1957,20 +1958,30 @@ class MarketScanService:
         extra = extra[extra["code"].isin(missing)].copy()
         recovery["source"] = metadata.get("source") or "hk_full_market_provider"
         recovery["provider_errors"] = list(metadata.get("provider_errors") or [])
+        recovery["provider_rejection_counts"] = metadata.get("rejection_counts", {})
+        recovery["missing_normalized_count"] = len(missing) - len(extra)
         if extra.empty or "provider_timestamp" not in extra:
+            recovery["invalid_timestamp_count"] = len(extra)
             return frame, recovery
 
         selected_at = self.clock().astimezone(SHANGHAI_TZ)
         trade_date = now.astimezone(SHANGHAI_TZ).date()
-        if selected_at.time() >= wall_time(16, 10):
+        closing = selected_at.time() >= wall_time(16, 10)
+        if closing:
             extra = _hk_rows_for_session(extra, selected_at, metadata["fetched_at"])
         provider_times = extra["provider_timestamp"].map(_parse_datetime)
-        fresh = provider_times.map(
-            lambda stamp: pd.notna(stamp) and stamp.astimezone(SHANGHAI_TZ).date() == trade_date
-            and -30.0 <= (selected_at - stamp).total_seconds() <= HK_QUOTE_FRESHNESS_SECONDS
+        lower_age = -30.0 if closing else 0.0
+        ages = provider_times.map(
+            lambda stamp: (selected_at - stamp).total_seconds()
+            if pd.notna(stamp) and stamp.astimezone(SHANGHAI_TZ).date() == trade_date else np.nan
         )
+        fresh = ages.between(lower_age, HK_QUOTE_FRESHNESS_SECONDS)
         numbers = extra[["price", "change_pct", "volume", "amount"]]
         usable = np.isfinite(numbers).all(axis=1) & numbers[["price", "volume", "amount"]].gt(0).all(axis=1)
+        recovery["invalid_timestamp_count"] = int(ages.isna().sum())
+        recovery["future_timestamp_count"] = int(ages.lt(lower_age).sum())
+        recovery["stale_timestamp_count"] = int(ages.gt(HK_QUOTE_FRESHNESS_SECONDS).sum())
+        recovery["invalid_quote_values_count"] = int((fresh & ~usable).sum())
         extra = extra.loc[fresh & usable].assign(is_connect=True)
         if extra.empty:
             return frame, recovery
