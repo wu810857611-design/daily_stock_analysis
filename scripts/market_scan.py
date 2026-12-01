@@ -106,6 +106,7 @@ def _parse_enabled_markets(value: str) -> tuple[str, ...]:
 
 
 from src.services.review_fact_consistency import fact_contract, validate_review_facts
+from src.services.review_buyback_prices import review_buyback_excerpt
 from src.services.research_execution import ResearchCallError, record_isolated_phase, run_isolated
 
 
@@ -130,7 +131,8 @@ MARKET_SCAN_REVIEW_SYSTEM_PROMPT = """
 3. view：审慎观点，需说明短线、波段、中线和长线的数据边界。
 
 输入 numeric_fact_contract 由程序生成：change_pct 单位是百分数的百分点，0.27972 表示0.27972%，绝不能乘100；price/amount单位依currency为CNY或HKD。
-引用已执行回购的具体价格时，按 buyback_prices 对齐日期、币种及 low（最低）、high（最高）、average（均价）。仅引用有依据的角色；缺区间端点时可只写回购事项，不可用均价补齐。
+已执行回购的具体价格只能引用 buyback_prices，逐项核对日期、币种及 low（最低）、high（最高）、average（均价）。
+多日表格中未列入契约的价格、公告中的回购授权上限和截至某日的累计区间都不属于单日成交。契约未列出所需日期或价格角色时，只写能核实的回购事项和风险，省略对应价格。明确未回购的期间不得写成有成交。
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字摘要可按实际显示位数舍入，可使用科学计数法，但不得改变方向、单位或币种。
 历史公告或其他来源的估值与当前numeric_fact_contract冲突时，不得用历史数字覆盖快照，
@@ -464,6 +466,24 @@ def _isolated_review_request(callback: Callable[[], Mapping[str, Any]], timeout:
     )
 
 
+def _review_input(candidate: Mapping[str, Any]) -> Dict[str, Any]:
+    evidence = {**candidate, "numeric_fact_contract": fact_contract(candidate)}
+    for parent, key in (("research_evidence", "announcements"), ("facts", "official_announcements")):
+        blocks = evidence.get(parent)
+        if not isinstance(blocks, Mapping):
+            continue
+        block = blocks.get(key)
+        if not isinstance(block, Mapping) or not isinstance(block.get("items"), list):
+            continue
+        items = [
+            {**item, "excerpt": review_buyback_excerpt(item["excerpt"])}
+            if isinstance(item, Mapping) and isinstance(item.get("excerpt"), str) else item
+            for item in block["items"]
+        ]
+        evidence[parent] = {**blocks, key: {**block, "items": items}}
+    return evidence
+
+
 def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[str, Any]]], Any]]:
     """Review bounded batches with classified, same-channel recovery."""
 
@@ -483,7 +503,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
 
         request_payload = {
             "task": "独立复核以下程序初筛候选；意见冲突会自动降级为观察。",
-            "candidates": [{**candidate, "numeric_fact_contract": fact_contract(candidate)} for candidate in candidates],
+            "candidates": [_review_input(candidate) for candidate in candidates],
         }
         if retry_feedback is not None:
             request_payload["retry_feedback"] = retry_feedback
