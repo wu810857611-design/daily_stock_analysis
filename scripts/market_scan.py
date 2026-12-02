@@ -134,7 +134,8 @@ MARKET_SCAN_REVIEW_SYSTEM_PROMPT = """
 已执行回购的具体价格只能引用 buyback_prices，逐项核对日期、币种及 low（最低）、high（最高）、average（均价）。
 多日表格中未列入契约的价格、公告中的回购授权上限和截至某日的累计区间都不属于单日成交。契约未列出所需日期或价格角色时，只写能核实的回购事项和风险，省略对应价格。明确未回购的期间不得写成有成交。
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
-values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字摘要可按实际显示位数舍入，可使用科学计数法，但不得改变方向、单位或币种。
+values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。
+今日涨跌幅使用契约change_pct；若引用历史新闻涨跌幅，须写明对应日期和新闻来源，以发行人对应的报道原值为准。
 历史公告或其他来源的估值与当前numeric_fact_contract冲突时，不得用历史数字覆盖快照，
 也不得将两者当作同一口径。当前输出结构不能安全并列这些数字时，应保留来源、日期、
 估值偏高等实质风险，定性说明差异并判watch/reject，不能为通过而删除风险或改名绕过校验。
@@ -264,11 +265,13 @@ def _reviewer_settings(label: str) -> Optional[Dict[str, Any]]:
 class ReviewResponseError(ValueError):
     """Safe, classified model-output failure that may recover on one retry."""
 
-    def __init__(self, reason_code: str, **details: Any) -> None:
+    def __init__(self, reason_code: str, *, accepted_reviews: Sequence[Mapping[str, Any]] = (),
+                 **details: Any) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
         self.retryable = True
         self.details = details
+        self.accepted_reviews = accepted_reviews
 
 
 class ReviewProviderError(RuntimeError):
@@ -412,7 +415,7 @@ def _review_retry_feedback(
                 hints.append({"field": field, "error": kind, "expected": source.get(field.removeprefix("buyback_")),
                               "date": source.get("date"), "currency": source.get("currency")})
                 continue
-            if kind in {"dated_claim_mismatch", "unsupported_dated_claim"} and field in {"pe", "amount"}:
+            if kind in {"dated_claim_mismatch", "unsupported_dated_claim"} and field in {"pe", "amount", "change_pct"}:
                 hints.append({"field": field, "error": kind, "expected": error.get("expected")})
                 continue
             if field not in {"numeric_facts", "price", "change_pct", "amount", "pe", "pb", "currency"}:
@@ -442,7 +445,10 @@ def _isolated_review_request(callback: Callable[[], Mapping[str, Any]], timeout:
             return True, callback()
         except Exception as exc:
             record_isolated_phase("review_failed")
-            return False, _review_error_record(exc)
+            failure = _review_error_record(exc)
+            if isinstance(exc, ReviewResponseError) and exc.accepted_reviews:
+                failure["accepted_reviews"] = exc.accepted_reviews
+            return False, failure
 
     try:
         ok, value = run_isolated(execute, timeout, network_timeout_seconds=timeout,
@@ -456,9 +462,10 @@ def _isolated_review_request(callback: Callable[[], Mapping[str, Any]], timeout:
     if ok:
         return value
     if value["error"] == "ReviewResponseError":
+        accepted_reviews = value.pop("accepted_reviews", ())
         details = {key: item for key, item in value.items()
                    if key not in {"error", "error_code", "retryable"}}
-        raise ReviewResponseError(value["error_code"], **details)
+        raise ReviewResponseError(value["error_code"], accepted_reviews=accepted_reviews, **details)
     raise ReviewProviderError(
         value["error_code"], retryable=value["retryable"],
         status_code=value.get("status_code"),
@@ -602,7 +609,9 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
             if (errors := validate_review_facts(item, inputs[str(item["code"])], require_echo=True))
         }
         if inconsistencies:
-            raise ReviewResponseError("response_numeric_fact_mismatch", numeric_errors=inconsistencies)
+            accepted = [item for item in reviews if str(item["code"]) not in inconsistencies]
+            raise ReviewResponseError("response_numeric_fact_mismatch", accepted_reviews=accepted,
+                                      numeric_errors=inconsistencies)
         record_isolated_phase("response_validation_completed")
         return payload
 
@@ -630,6 +639,8 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
             timeout_fallback = None
             for offset in range(0, len(candidates), REVIEW_BATCH_SIZE):
                 batch = candidates[offset:offset + REVIEW_BATCH_SIZE]
+                pending = batch
+                accepted: Dict[str, Mapping[str, Any]] = {}
                 batch_number = offset // REVIEW_BATCH_SIZE + 1
                 batch_summary: Dict[str, Any] = {
                     "batch": batch_number,
@@ -674,7 +685,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                         "batch_attempt": batch_attempt,
                         "model": model,
                         "model_role": "primary" if model_index == 0 else "fallback",
-                        "candidate_count": len(batch),
+                        "candidate_count": len(pending),
                         "status": "running",
                         "started_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="milliseconds"),
                         "timeout_seconds": round(request_timeout, 3),
@@ -686,7 +697,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                     request_started = time.monotonic()
                     try:
                         payload = _isolated_review_request(
-                            lambda: request_batch(batch, request_timeout, model, retry_feedback), request_timeout,
+                            lambda: request_batch(pending, request_timeout, model, retry_feedback), request_timeout,
                             execution_diagnostics=record.setdefault("execution", {}),
                         )
                     except Exception as exc:  # noqa: BLE001 - bounded and classified.
@@ -700,7 +711,12 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                             status="retrying", error_code=record["error_code"]
                         )
                         retryable = bool(getattr(exc, "retryable", False))
-                        feedback = _review_retry_feedback(exc, batch)
+                        if isinstance(exc, ReviewResponseError) and exc.accepted_reviews:
+                            accepted.update((str(item["code"]), item) for item in exc.accepted_reviews)
+                            pending = [item for item in pending if str(item["code"]) not in accepted]
+                            record["accepted_candidate_count"] = len(exc.accepted_reviews)
+                            batch_summary["fallback_used"] |= model_index > 0
+                        feedback = _review_retry_feedback(exc, pending)
                         if feedback is not None:
                             retry_feedback = feedback
                         if can_switch and model_index == 0 and record["error_code"] == "provider_timeout":
@@ -733,12 +749,13 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                     if can_switch and (primary_timed_out or timeout_fallback is not None):
                         timeout_fallback = model if model_index > 0 else None
                     record["status"] = "completed"
-                    merged.extend(payload["reviews"])
+                    accepted.update((str(item["code"]), item) for item in payload["reviews"])
+                    merged.extend(accepted[str(item["code"])] for item in batch)
                     diagnostics["completed_candidate_count"] = len(merged)
                     batch_summary.pop("error_code", None)
                     batch_summary.update(
                         status="completed", model=model,
-                        fallback_used=model_index > 0,
+                        fallback_used=batch_summary["fallback_used"] or model_index > 0,
                     )
                     completed = True
                     break

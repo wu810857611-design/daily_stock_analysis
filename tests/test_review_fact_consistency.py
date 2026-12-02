@@ -536,3 +536,24 @@ def test_valuation_source_label_cannot_hide_a_wrong_snapshot_multiple():
     candidate = {"code": "HK06690", "pb": 1.45}
     assert not validate_review_facts({"risks": [risk]}, candidate)
     assert validate_review_facts({"risks": [risk + "，当前PB为2026倍"]}, candidate)
+
+
+def test_issuer_news_return_is_checked_for_its_date_without_replacing_current_return():
+    item = {"published_date": "2026-11-30", "title": "11月30日模塑科技涨9.97%，基金重仓该股"}
+    candidate = {"code": "000700", "name": "模塑科技", "change_pct": 1.55, "pe": 873.54,
+                 "facts": {"snapshot_fetched_at": "2026-12-02T20:05:25+08:00"},
+                 "research_evidence": {"announcements_and_news": {"items": [item]}}}
+    news = "新闻检索非交易所公告，11月30日涨9.97%的报道未经正式公告核实"
+
+    def errors(text):
+        return validate_review_facts({"risks": [text], "numeric_facts": numeric_facts(candidate)}, candidate,
+                                     require_echo=True)
+
+    assert not errors(news + "，今日涨幅1.55%，PE 873.54倍")
+    assert errors(news.replace("9.97", "1.55"))[0]["error"] == "dated_claim_mismatch"
+    assert errors(news.replace("11月30", "12月1"))[0]["error"] == "unsupported_dated_claim"
+    assert errors("11月30日涨9.97%")[0]["error"] == "unsupported_dated_claim"
+    assert errors(news + "，今日涨幅9.97%")[0]["error"] == "snapshot_claim_mismatch"
+    assert errors("PE 873倍")[0]["error"] == "snapshot_claim_mismatch"
+    item["title"] = item["title"].replace("模塑科技", "其他公司")
+    assert errors(news)[0]["error"] == "unsupported_dated_claim"
