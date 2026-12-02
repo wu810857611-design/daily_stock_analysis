@@ -19,6 +19,7 @@ ALTERNATE_ENDPOINT = "https://web.sqt.gtimg.cn/q="
 SINA_HK_ENDPOINT = "https://hq.sinajs.cn/list="
 HK_CLOSE_CONFIRMATION_SOURCE = "tencent+sina.hk_closing_snapshots"
 HK_QUOTE_FRESHNESS_SECONDS = 90.0
+_HK_BATCH_WORKERS = 4
 _RECORD = re.compile(r'v_((?:r_)?[A-Za-z0-9]+)="([^"]*)"')
 _SINA_RECORD = re.compile(r'var hq_str_rt_hk([0-9]{5})="([^"]*)"')
 
@@ -128,6 +129,13 @@ def _eligible_turnover(volume: Optional[float], amount: Optional[float], closing
     )
 
 
+def _read_batches(read: Callable, batches: Sequence):
+    if len(batches) <= 1 or _HK_BATCH_WORKERS == 1:
+        return list(map(read, batches))
+    with ThreadPoolExecutor(max_workers=min(len(batches), _HK_BATCH_WORKERS)) as pool:
+        return list(pool.map(read, batches))
+
+
 def load_fresh_hk_membership_snapshot(
     symbols: Sequence[str],
     *,
@@ -138,6 +146,7 @@ def load_fresh_hk_membership_snapshot(
     opener: Callable[..., Any] = request.urlopen,
     endpoints: Sequence[str] = (PRIMARY_ENDPOINT, ALTERNATE_ENDPOINT),
     closing: bool = False,
+    allow_empty: bool = False,
 ) -> Mapping[str, Any]:
     """Fetch fresh quotes for a cached, independently verified HK Connect set.
 
@@ -155,11 +164,10 @@ def load_fresh_hk_membership_snapshot(
     if not canonical:
         raise ValueError("verified HK Connect membership is empty")
 
-    records: Dict[str, Mapping[str, Any]] = {}
-    provider_errors: List[str] = []
-    route_stats: List[Dict[str, Any]] = []
-    for offset in range(0, len(canonical), max(1, int(chunk_size))):
-        unresolved = canonical[offset : offset + max(1, int(chunk_size))]
+    def read_batch(unresolved: list[str]):
+        records: Dict[str, Mapping[str, Any]] = {}
+        provider_errors: List[str] = []
+        route_stats: List[Dict[str, Any]] = []
         for route_index, endpoint in enumerate(endpoints):
             if not unresolved:
                 break
@@ -205,7 +213,17 @@ def load_fresh_hk_membership_snapshot(
                 }
             )
             unresolved = [symbol for symbol in unresolved if symbol not in parsed]
+        return records, provider_errors, route_stats
 
+    chunk_size = max(1, int(chunk_size))
+    batches = [canonical[i:i + chunk_size] for i in range(0, len(canonical), chunk_size)]
+    records = {}
+    provider_errors = []
+    route_stats = []
+    for quotes, errors, routes in _read_batches(read_batch, batches):
+        records.update(quotes)
+        provider_errors.extend(errors)
+        route_stats.extend(routes)
     fetched_at = now or datetime.now(SHANGHAI_TZ)
     previously_fresh = len(records)
     if not closing:
@@ -216,13 +234,13 @@ def load_fresh_hk_membership_snapshot(
             )
         }
     expired_during_batch = previously_fresh - len(records)
-    if not records:
+    if not records and not allow_empty:
         detail = "; ".join(provider_errors) or "no fresh timestamped quotes"
         raise RuntimeError(f"Tencent HK membership quote fallback unavailable: {detail}")
     provider_times = sorted(str(item["provider_timestamp"]) for item in records.values())
     return {
         "records": list(records.values()),
-        "as_of": provider_times[-1],
+        "as_of": provider_times[-1] if provider_times else "",
         "fetched_at": fetched_at.isoformat(timespec="seconds"),
         "source": "tencent.hk_membership_batch",
         "provider_errors": provider_errors,
@@ -240,11 +258,11 @@ def load_sina_hk_membership_snapshot(
 ) -> Mapping[str, Any]:
     """Read only the supplied HK symbols from Sina's timestamped HK quote route."""
     codes = sorted({code for code in symbols if re.fullmatch(r"HK[0-9]{5}", code)})
-    rows = []
-    errors = []
-    rejection_counts: Counter = Counter()
-    for offset in range(0, len(codes), 50):
-        batch = {code[2:] for code in codes[offset:offset + 50]}
+
+    def read_batch(codes: list[str]):
+        batch = {code[2:] for code in codes}
+        rows = []
+        rejection_counts: Counter = Counter()
         query = ",".join(f"rt_hk{code}" for code in sorted(batch))
         outgoing = request.Request(SINA_HK_ENDPOINT + query, headers={
             "Referer": "https://finance.sina.com.cn/",
@@ -254,8 +272,7 @@ def load_sina_hk_membership_snapshot(
             with opener(outgoing, timeout=5) as response:
                 payload = response.read(128 * 1024).decode("gb18030", errors="replace")
         except (OSError, ValueError) as exc:
-            errors.append(f"{type(exc).__name__}:{exc}")
-            continue
+            return [], [f"{type(exc).__name__}:{exc}"], rejection_counts
         sampled_at = now or datetime.now(SHANGHAI_TZ)
         seen = set()
         for code, payload_row in _SINA_RECORD.findall(payload):
@@ -275,6 +292,16 @@ def load_sina_hk_membership_snapshot(
             rows.append({"code": f"HK{code}", "name": fields[1], "price": price, "change_pct": change,
                          "volume": volume, "amount": amount, "is_connect": True,
                          "provider_timestamp": stamp.isoformat(timespec="seconds")})
+        return rows, [], rejection_counts
+
+    batches = [codes[offset:offset + 50] for offset in range(0, len(codes), 50)]
+    rows = []
+    errors = []
+    rejection_counts: Counter = Counter()
+    for batch_rows, batch_errors, batch_rejections in _read_batches(read_batch, batches):
+        rows.extend(batch_rows)
+        errors.extend(batch_errors)
+        rejection_counts.update(batch_rejections)
     return {"records": rows, "source": "sina.hk_membership_batch", "is_connect_universe": True,
             "fetched_at": (now or datetime.now(SHANGHAI_TZ)).isoformat(timespec="seconds"),
             "provider_errors": errors, "rejection_counts": dict(rejection_counts)}

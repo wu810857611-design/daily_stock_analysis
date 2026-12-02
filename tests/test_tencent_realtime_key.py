@@ -1,5 +1,6 @@
 """Request the provider's live HK namespace without changing quote admission."""
 from datetime import datetime, timedelta
+from threading import Barrier
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -56,6 +57,7 @@ def test_tencent_membership_uses_each_response_clock_and_discards_quotes_aged_du
             return next(clocks)
 
     monkeypatch.setattr(snapshot, "datetime", ResponseClock)
+    monkeypatch.setattr(snapshot, "_HK_BATCH_WORKERS", 1)
     replies = iter((record(age=0), record("r_hk00982", code="00982", age=-95)))
     result = load_fresh_hk_membership_snapshot(
         ["HK00981", "HK00982"], endpoints=("https://example.test/q=",), chunk_size=1,
@@ -64,6 +66,22 @@ def test_tencent_membership_uses_each_response_clock_and_discards_quotes_aged_du
     assert [row["code"] for row in result["records"]] == ["HK00982"]
     assert result["expired_during_batch_count"] == 1
     assert result["fetched_at"] == end.isoformat()
+
+
+def test_independent_tencent_batches_overlap_and_reject_stale_rows():
+    running = Barrier(2)
+
+    def opener(req, **_kwargs):
+        running.wait(timeout=2)
+        code = req.full_url[-5:]
+        return Response(record(f"r_hk{code}", code=code, age=91 if code == "00982" else 90))
+
+    result = load_fresh_hk_membership_snapshot(
+        ["HK00981", "HK00982"], now=NOW, chunk_size=1,
+        endpoints=(snapshot.PRIMARY_ENDPOINT,), opener=opener,
+    )
+    assert [row["code"] for row in result["records"]] == ["HK00981"]
+    assert result["route_stats"][1]["rejection_counts"] == {"stale_timestamp": 1}
 
 
 @pytest.mark.parametrize('key,code', [('r_hk00981', '01347'), ('r_hk00981', ''),

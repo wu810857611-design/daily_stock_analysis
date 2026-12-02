@@ -1014,6 +1014,48 @@ def test_hk_gap_targets_only_missing_codes_before_full_market_fallback(tmp_path)
     assert diag["hk_quote_gap_recovery"]["remaining_missing_count"] == 0
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_hk_merge_refreshes_only_expired_members_and_never_admits_stale_quotes(tmp_path, recover):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+    current = NOW
+    requests = []
+
+    def unavailable():
+        raise TimeoutError("connect endpoint unavailable")
+
+    def row(code, age=0):
+        return {"code": code, "name": code, "price": 100, "change_pct": 1,
+                "amount": 1000, "volume": 50,
+                "provider_timestamp": (current - timedelta(seconds=age)).isoformat()}
+
+    def tencent(codes):
+        requests.append(codes)
+        records = [row("HK00700", 89)] if len(requests) == 1 else [
+            row("HK00700", 2 if recover else 91), row("HK09988"),
+        ]
+        return {"is_connect_universe": True, "source": "tencent", "records": records}
+
+    def targeted(codes):
+        nonlocal current
+        assert codes == ["HK00981"]
+        current += timedelta(seconds=3)
+        return {"is_connect_universe": True, "source": "sina", "records": [row("HK00981")]}
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
+                       hk_membership_loader=tencent, clock=lambda: current)
+    service.hk_gap_snapshot_loader = targeted
+    result = service.run_l1()
+    diag = result.diagnostics
+    assert requests == [["HK00700", "HK00981"], ["HK00700"]]
+    assert diag["hk_snapshot_coverage"]["missing_codes"] == ([] if recover else ["HK00700"])
+    recovery = diag["hk_quote_gap_recovery"]
+    assert recovery["expired_before_finalisation"] == ["HK00700"]
+    assert set(recovery["recovered"]) == ({"HK00700", "HK00981"} if recover else {"HK00981"})
+    assert recovery["refresh"]["stale_timestamp_count"] == int(not recover)
+    cache = json.loads(service.config.hk_cache_path.read_text())["records"]
+    assert "HK09988" not in {row["code"] for row in cache}
+
+
 def test_hk_connect_primary_keeps_invalid_rows_in_expected_coverage(tmp_path):
     result = _service(
         tmp_path, qwen=ReviewRecorder(), deepseek=ReviewRecorder(),
@@ -2803,7 +2845,7 @@ def test_numeric_retry_feedback_keeps_source_conflict_on_watch_and_sibling_indep
     assert candidate["research_evidence"]["announcements"] == evidence["announcements"]
     qwen_calls = [body for model, body in calls if model == "openai/test-qwen"]
     sibling_calls = [body for model, body in calls if model == "deepseek/test-deepseek"]
-    assert qwen_calls[0]["candidates"] == qwen_calls[1]["candidates"]
+    assert qwen_calls[1]["candidates"] == [item for item in qwen_calls[0]["candidates"] if item["code"] == "600001"]
     assert qwen_calls[1]["retry_feedback"]["numeric_errors"]["600001"][0]["expected"] == 20
     assert all("retry_feedback" not in body for body in sibling_calls)
 

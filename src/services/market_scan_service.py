@@ -1925,6 +1925,53 @@ class MarketScanService:
             coverage["covered_count"],
         )
 
+    def _finalise_hk_membership_quotes(
+        self, frame: pd.DataFrame, membership_codes: set[str], now: datetime, recovery: Dict[str, Any],
+    ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+        """Refresh remaining gaps once and enforce freshness at the merge boundary."""
+        def fresh_rows(rows: pd.DataFrame) -> pd.DataFrame:
+            if rows.empty or "provider_timestamp" not in rows:
+                return rows.iloc[:0]
+            current = self.clock().astimezone(SHANGHAI_TZ)
+            stamps = pd.to_datetime(rows["provider_timestamp"].map(_parse_datetime), utc=True)
+            oldest = max(current - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS),
+                         current.replace(hour=0, minute=0, second=0, microsecond=0))
+            return rows.loc[stamps.between(oldest, current)]
+
+        accepted = fresh_rows(frame)
+        aged = sorted(set(frame["code"]) - set(accepted["code"]))
+        coverage = _hk_snapshot_coverage(accepted, membership_codes)
+        missing = coverage["missing_codes"]
+        if not missing:
+            return accepted, recovery
+
+        refresh = self.hk_membership_snapshot_loader
+        if refresh is not None:
+            frame, refreshed = self._recover_hk_snapshot_gaps(
+                accepted, missing, now, lambda: refresh(missing),
+                "is_connect_universe", "hk_membership_quote_refresh", coverage["covered_count"],
+            )
+        else:
+            frame, refreshed = accepted, {}
+        final = fresh_rows(frame)
+        final_codes = set(final["code"])
+        final_coverage = _hk_snapshot_coverage(final, membership_codes)
+        accepted_recovery = {
+            code: timestamp for code, timestamp in recovery.get("recovered", {}).items()
+            if code in final_codes and code not in refreshed.get("recovered", {})
+        }
+        refreshed_quotes = {code: timestamp for code, timestamp in refreshed.get("recovered", {}).items()
+                            if code in final_codes}
+        return final, {
+            **recovery,
+            "initial_covered_count": recovery.get("initial_covered_count", coverage["covered_count"]),
+            "requested_count": recovery.get("requested_count", len(missing)),
+            "recovered": {**accepted_recovery, **refreshed_quotes},
+            "remaining_missing_count": len(final_coverage["missing_codes"]),
+            "expired_before_finalisation": sorted(set(aged) | (set(frame["code"]) - final_codes)),
+            "refresh": refreshed,
+        }
+
     def _recover_hk_snapshot_gaps(
         self, frame: pd.DataFrame, missing: Sequence[str], now: datetime,
         loader: Optional[SnapshotLoader], proof_flag: str, provider: str, covered_count: int,
@@ -2087,7 +2134,9 @@ class MarketScanService:
                     frame = _normalise_snapshot(frame_raw, market=MARKET_HK, now=now)
                     frame = frame[frame["code"].isin(membership_codes)].copy()
                     frame = _hk_rows_for_session(frame, self.clock(), metadata["fetched_at"])
-                    if frame.empty:
+                    intraday_targeted = (self.hk_gap_snapshot_loader is not None
+                                         and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10))
+                    if frame.empty and not intraday_targeted:
                         raise MarketScanError(
                             "HK membership quote fallback returned no fresh constituents"
                         )
@@ -2101,7 +2150,12 @@ class MarketScanService:
                     frame, gap_recovery = self._supplement_hk_membership_quotes(
                         frame, membership_codes, now
                     )
-                    if gap_recovery.get("recovered"):
+                    if intraday_targeted:
+                        frame, gap_recovery = self._finalise_hk_membership_quotes(frame, membership_codes, now, gap_recovery)
+                        metadata["fetched_at"] = _iso_datetime(self.clock())
+                        metadata["as_of"] = (max(frame["provider_timestamp"].map(_parse_datetime)).isoformat()
+                                             if not frame.empty else "")
+                    if gap_recovery.get("recovered") and gap_recovery.get("source"):
                         quote_source = f'{quote_source}+{gap_recovery["source"]}'
                     cache_payload = {
                         "schema_version": SCHEMA_VERSION,
@@ -2121,7 +2175,8 @@ class MarketScanService:
                         "records": frame.to_dict(orient="records"),
                         "quote_gap_recovery": gap_recovery,
                     }
-                    _atomic_write_json(self.config.hk_cache_path, cache_payload)
+                    if not frame.empty:
+                        _atomic_write_json(self.config.hk_cache_path, cache_payload)
                     metadata.update(
                         {
                             "source": quote_source,
@@ -3731,7 +3786,7 @@ def default_hk_membership_snapshot_loader(
         load_fresh_hk_membership_snapshot,
     )
 
-    return load_fresh_hk_membership_snapshot(symbols)
+    return load_fresh_hk_membership_snapshot(symbols, allow_empty=True)
 
 
 def default_history_loader(stock_code: str, lookback_days: int) -> Any:

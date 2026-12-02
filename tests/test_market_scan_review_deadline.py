@@ -269,16 +269,18 @@ def test_numeric_retry_gets_safe_feedback_without_changing_evidence_or_later_bat
     assert json.dumps(candidates, ensure_ascii=False, sort_keys=True) == original
     bodies = [json.loads(line) for line in captured.read_text().splitlines()]
     assert len(bodies) == 3  # Failed batch, corrected retry, independent next batch.
-    assert bodies[0]["candidates"] == bodies[1]["candidates"]
+    assert bodies[1]["candidates"] == [bodies[0]["candidates"][0]]
     assert "retry_feedback" not in bodies[0] and "retry_feedback" not in bodies[2]
     feedback = bodies[1]["retry_feedback"]
     assert feedback["error_code"] == "response_numeric_fact_mismatch"
-    assert feedback["expected_codes"] == [item["code"] for item in candidates[:4]]
+    assert feedback["expected_codes"] == ["600865"]
     assert feedback["numeric_errors"]["600865"] == [{
         "field": "pe", "error": "snapshot_claim_mismatch", "expected": 218.41,
     }] * min(error_count, 8)
     assert "UNTRUSTED_RESPONSE_TEXT" not in json.dumps(feedback)
     requests = reviewer.diagnostics["requests"]
+    assert requests[0]["accepted_candidate_count"] == 3
+    assert "accepted_reviews" not in requests[0]
     assert len(requests[0]["numeric_errors"]["600865"]) == error_count
     assert requests[0]["numeric_errors"]["600865"][0]["observed"] == 100.24
     assert "UNTRUSTED_RESPONSE_TEXT" in requests[0]["numeric_errors"]["600865"][0]["claim_context"]

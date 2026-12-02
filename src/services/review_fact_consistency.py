@@ -134,12 +134,11 @@ def _prose_matches(field: str, expected: float, observed: float, literal: str,
 
 # Only admit source-specific figures with an identifiable issuer, date and unit.
 # These values never replace numeric_facts in the required snapshot echo.
-def _dated_evidence(candidate: Mapping[str, Any]) -> dict:
+def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
     facts = candidate.get("facts") or {}
     research = candidate.get("research_evidence") or {}
     if not isinstance(facts, Mapping) or not isinstance(research, Mapping):
         return {}
-    cutoff = str(facts.get("snapshot_fetched_at") or facts.get("as_of") or "")[:10]
     code = str(candidate.get("code") or "")
     name = str(candidate.get("name") or "")
     if not re.fullmatch(r"\d{6}", code) or not name or not cutoff:
@@ -168,6 +167,16 @@ def _dated_evidence(candidate: Mapping[str, Any]) -> dict:
                 amounts = [float(v) for v in values]
             else:
                 title = str(item.get("title") or "")
+                # A dated issuer-led news headline is evidence of the report,
+                # distinct from the current exchange snapshot.
+                news = re.match(
+                    rf"^(?:(\d{{4}})年)?(\d{{1,2}})月(\d{{1,2}})日\s*{re.escape(name)}"
+                    r"(涨|跌)(?:幅)?\s*(\d+(?:\.\d+)?)\s*[%％](?=$|[\s，,。；;：:])",
+                    title,
+                )
+                if news and (int(news[1] or day.year), int(news[2]), int(news[3])) == (day.year, day.month, day.day):
+                    reported = float(news[5]) * (-1 if news[4] == "跌" else 1)
+                    records.setdefault(("change_pct", day), set()).add(reported)
                 if not title.startswith(f"{name}{code}龙虎榜数据"):
                     continue
                 snippet = str(item.get("snippet") or "")
@@ -180,21 +189,33 @@ def _dated_evidence(candidate: Mapping[str, Any]) -> dict:
     return records
 
 
-def _dated_values(field: str, prefix: str, records: dict) -> set[float] | None:
+def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: str) -> set[float] | None:
     """None denotes a snapshot claim; a dated claim needs one unambiguous source value."""
-    if field not in {"pe", "amount"}:
+    if field not in {"pe", "amount", "change_pct"}:
         return None
     clause = re.split(r"[。！？\n]", prefix)[-1]
     if field == "pe":
         scope = re.search(r"(\d{4}-\d{2}-\d{2})(?:公司发布[^，；]{0,18}|异常波动)?公告"
                           r"[^。！？]{0,85}动态$", clause)
-    else:
+    elif field == "amount":
         scope = re.search(r"(?<![\d-])((?:\d{4}-)?\d{1,2}[-月]\d{1,2})日?"
                           r"(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|涨停|收报|收盘)[^。；]{0,48}$", clause)
+    else:
+        scope = re.search(r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2})日?$", clause)
     if not scope or re.search(r"当前|今日|今天|最新|快照|同行|行业|同业|板块|市场整体|另一|其他公司", scope[0]):
         return None
-    token = scope[1].replace("月", "-")
+    token = scope[1].replace("年", "-").replace("月", "-")
     parts = tuple(int(part) for part in token.split("-"))
+    if field == "change_pct":
+        try:
+            current = date.fromisoformat(cutoff)
+        except ValueError:
+            return set()
+        if (current.year, current.month, current.day)[-len(parts):] == parts:
+            return None
+        attribution = clause + re.split(r"[。！？\n]", suffix, maxsplit=1)[0]
+        if not re.search(r"报道|新闻|媒体", attribution):
+            return set()
     values = set()
     for (kind, day), numbers in records.items():
         if kind == field and (day.year, day.month, day.day)[-len(parts):] == parts:
@@ -223,10 +244,11 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
         values = review.get(key) or []
         texts.extend((key, value) for value in
                      ([values] if isinstance(values, str) else [str(value) for value in values]))
-    dated = _dated_evidence(candidate)
-    buyback_prices = buyback_price_evidence(candidate)
     facts = candidate.get("facts")
     as_of = str(facts.get("as_of") or facts.get("snapshot_fetched_at") or "") if isinstance(facts, Mapping) else ""
+    cutoff = str(facts.get("snapshot_fetched_at") or as_of)[:10] if isinstance(facts, Mapping) else ""
+    dated = _dated_evidence(candidate, cutoff)
+    buyback_prices = buyback_price_evidence(candidate)
     for text_field, text in texts:
         errors.extend(buyback_price_errors(text, text_field, buyback_prices, as_of))
         for field, pattern in _CLAIMS.items():
@@ -280,7 +302,8 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                     # echoes and any absolute amount claims still get checked.
                     continue
                 value = float(literal.replace(",", ""))
-                sourced = _dated_values(field, text[context_start:match.start()], dated)
+                sourced = _dated_values(field, text[context_start:match.start()], dated, cutoff,
+                                        text[match.end():match.end() + 52])
                 if sourced is not None and len(sourced) != 1:
                     errors.append({"field": field, "error": "unsupported_dated_claim",
                                    "claim": match.group(0), **context})
@@ -308,7 +331,7 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                     valid = _prose_matches(field, reference, value, literal)
                     currency = match.group(2) if field == "price" else None
                 if field == "change_pct" and direction:
-                    if direction * expected[field] < 0 or (direction > 0 and value < 0):
+                    if direction * reference < 0 or (direction > 0 and value < 0):
                         valid = False
                 if currency:
                     currency = "HKD" if currency.lower() in {"港元", "港币", "hkd"} else "CNY"

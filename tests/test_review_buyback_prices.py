@@ -177,6 +177,29 @@ def test_ff305_disclosed_average_overrides_news_derived_average_for_the_same_tra
     assert check(stock, "12月1日回购均价141.6842美元")[0]["error"] == "unsupported_buyback_price"
 
 
+def test_hk_monthly_return_keeps_historical_event_but_omits_unverified_daily_price():
+    excerpt = """每月證券變動確認
+月報表 - 2026年11月
+擬註銷但尚未註銷的贖回/購回股份
+已購回作註銷但尚未註
+銷的股份 2026年10月22日 10,000,000 4.9778 HKD 0.054%
+已購回作註銷但尚未註
+銷的股份 2026年10月14日 8,000,000 5.1654 HKD 0.043%
+足夠公眾持股量的確認"""
+    monthly = {"title": "股份发行人证券变动的月报表", "published_date": "2026-12-02",
+               "body_excerpt_available": True, "excerpt": excerpt}
+    stock = {**candidate(announcements=[monthly]), "code": "HK01177", "name": "中国生物制药",
+             "facts": {"official_announcements": {"items": [monthly]}}}
+    sent = _review_input(stock)
+    for block in (sent["research_evidence"]["announcements"], sent["facts"]["official_announcements"]):
+        projected = block["items"][0]["excerpt"]
+        assert "2026年10月22日 10,000,000" in projected
+        assert "4.9778" not in projected and "5.1654" not in projected
+    assert "4.9778" in monthly["excerpt"]
+    assert "buyback_prices" not in fact_contract(stock)
+    assert check(stock, "10月22日回购均价4.9778港元")[0]["error"] == "unsupported_buyback_price"
+
+
 @pytest.mark.parametrize("body", [
     FF305.replace("HKD\n140.2301", "140.2301"),
     FF305.replace("2026年12月1日\nFF305", "2026年12月2日\nFF305"),
@@ -256,7 +279,7 @@ def test_buyback_mismatch_retries_only_affected_channel_and_preserves_dual_gate(
     attempts = [b for m, b in calls if m == "deepseek/test-deepseek" and any(
         c["code"] == "600001" for c in b["candidates"])]
     assert len(attempts) == 2
-    assert attempts[0]["candidates"] == attempts[1]["candidates"]
+    assert attempts[1]["candidates"] == [item for item in attempts[0]["candidates"] if item["code"] == "600001"]
     assert attempts[1]["retry_feedback"]["numeric_errors"] == {"600001": [{
         "field": "buyback_high", "error": "buyback_price_mismatch", "date": "2026-07-28",
         "currency": "CNY", "expected": 8.4}]}

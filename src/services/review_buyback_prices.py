@@ -49,6 +49,11 @@ _FF305_EVENT = re.compile(
     rf"\s*(?:變動|变动)日期\s*({_FF305_DATE})\s*"
 )
 _FF305_PRICE = re.compile(r"\s*[\d,]+\s+\d+(?:\.\d+)?\s*%\s+HKD\s+(\d+(?:\.\d+)?)\s*")
+_MONTHLY_PENDING_ROWS = re.compile(
+    rf"(^[ \t]*已[購购]回作[註注][銷销]但尚未[註注]\s*[銷销]的股份\s+"
+    rf"{_FF305_DATE}\s+[\d,]+\s+)\d+(?:\.\d+)?([ \t]+(?:HKD|USD|CNY|RMB)\b)",
+    re.M,
+)
 
 
 def _normalize(value: Any) -> str:
@@ -273,7 +278,7 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
 
 
 def review_buyback_excerpt(excerpt: str) -> str:
-    """Hide cumulative price figures from daily review while retaining the event."""
+    """Keep dated events while removing prices outside the daily review contract."""
     def redact(paragraph: re.Match) -> str:
         body = paragraph[0]
         if not _BUYBACK.search(_normalize(body).replace("\n", "")):
@@ -283,7 +288,10 @@ def review_buyback_excerpt(excerpt: str) -> str:
 
     # Supplied PDF paragraphs can wrap midword or midlabel. Leave other
     # sentences and the original archived disclosure untouched.
-    return re.sub(r"(?:截至|截止至?|累计)\s*\d[^。！？；]*?(?=[。！？；]|\Z)", redact, excerpt)
+    result = re.sub(r"(?:截至|截止至?|累计)\s*\d[^。！？；]*?(?=[。！？；]|\Z)", redact, excerpt)
+    if re.search(r"(?:月[報报]表|每月[證证]券[變变][動动][確确][認认])", result):
+        result = _MONTHLY_PENDING_ROWS.sub(r"\g<1>〔历史回购价〕\2", result)
+    return result
 
 
 def buyback_price_errors(text: str, field: str, records: list[dict], as_of: str = "") -> list[dict]:

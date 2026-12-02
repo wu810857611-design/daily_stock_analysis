@@ -103,8 +103,10 @@ requests = reviewer.diagnostics["requests"]
 if invalid_first:
     assert requests[0]["error_code"] == "response_numeric_fact_mismatch"
     assert requests[1]["retry_feedback"]["numeric_errors"]["600001"][0]["expected"] == 12.3
-    assert json.loads(calls[0]["body"]["messages"][1]["content"])["candidates"] == (
-        json.loads(calls[1]["body"]["messages"][1]["content"])["candidates"])
+    first = json.loads(calls[0]["body"]["messages"][1]["content"])["candidates"]
+    retried = json.loads(calls[1]["body"]["messages"][1]["content"])["candidates"]
+    assert retried == [first[0]]
+    assert requests[0]["accepted_candidate_count"] == 3
 assert all(r["model_role"] == "primary" for r in requests)
 print(json.dumps({"request_count": len(calls), "completed": len(outcome["reviews"])}))
 '''
