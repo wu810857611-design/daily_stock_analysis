@@ -1896,29 +1896,29 @@ class MarketScanService:
     def _supplement_hk_membership_quotes(
         self, frame: pd.DataFrame, membership_codes: set[str], now: datetime,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """Fill only verified fresh gaps, preferring a targeted quote to pagination."""
+        """Keep slow full-market pagination out of a usable intraday snapshot."""
         coverage = _hk_snapshot_coverage(frame, membership_codes)
         missing = coverage["missing_codes"]
         gap_loader = self.hk_gap_snapshot_loader
-        if gap_loader is not None and missing and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10):
-            frame, targeted = self._recover_hk_snapshot_gaps(
+        if gap_loader is not None and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10):
+            frame, recovery = self._recover_hk_snapshot_gaps(
                 frame, missing, now, lambda: gap_loader(missing),
                 "is_connect_universe", "hk_gap_snapshot_loader", coverage["covered_count"],
             )
-            after_targeted = _hk_snapshot_coverage(frame, membership_codes)
-            frame, recovery = self._recover_hk_snapshot_gaps(
-                frame, after_targeted["missing_codes"], now, self.hk_all_snapshot_loader,
-                "is_full_hk_universe", "hk_all_snapshot_loader", after_targeted["covered_count"],
+            frame, recovery = self._finalise_hk_membership_quotes(frame, membership_codes, now, recovery)
+            if self.hk_all_snapshot_loader is None or not recovery.get("remaining_missing_count"):
+                return frame, recovery
+            if _hk_snapshot_coverage(frame, membership_codes)["covered_count"]:
+                recovery["full_market_fallback"] = {"status": "skipped", "reason": "fresh_targeted_quotes_available"}
+                return frame, recovery
+            frame, full_market = self._recover_hk_snapshot_gaps(
+                frame, sorted(membership_codes), now, self.hk_all_snapshot_loader,
+                "is_full_hk_universe", "hk_all_snapshot_loader", 0,
             )
-            if not recovery:
-                return frame, targeted
-            recovery["targeted"] = targeted
-            recovery["initial_covered_count"] = targeted["initial_covered_count"]
-            recovery["requested_count"] = len(missing)
-            recovery["source"] = "+".join(dict.fromkeys(
-                result["source"] for result in (targeted, recovery) if result["recovered"]
-            ))
-            recovery["recovered"] = {**targeted["recovered"], **recovery["recovered"]}
+            recovery["full_market_fallback"] = full_market
+            recovery["remaining_missing_count"] = full_market["remaining_missing_count"]
+            if full_market["recovered"]:
+                recovery.update(source=full_market["source"], recovered=full_market["recovered"])
             return frame, recovery
         return self._recover_hk_snapshot_gaps(
             frame, missing, now, self.hk_all_snapshot_loader, "is_full_hk_universe", "hk_all_snapshot_loader",
@@ -2151,11 +2151,12 @@ class MarketScanService:
                         frame, membership_codes, now
                     )
                     if intraday_targeted:
-                        frame, gap_recovery = self._finalise_hk_membership_quotes(frame, membership_codes, now, gap_recovery)
                         metadata["fetched_at"] = _iso_datetime(self.clock())
                         metadata["as_of"] = (max(frame["provider_timestamp"].map(_parse_datetime)).isoformat()
                                              if not frame.empty else "")
-                    if gap_recovery.get("recovered") and gap_recovery.get("source"):
+                    if gap_recovery.get("full_market_fallback", {}).get("recovered"):
+                        quote_source = gap_recovery["source"]
+                    elif gap_recovery.get("recovered") and gap_recovery.get("source"):
                         quote_source = f'{quote_source}+{gap_recovery["source"]}'
                     cache_payload = {
                         "schema_version": SCHEMA_VERSION,

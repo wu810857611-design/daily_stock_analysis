@@ -1044,6 +1044,7 @@ def test_hk_merge_refreshes_only_expired_members_and_never_admits_stale_quotes(t
     service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
                        hk_membership_loader=tencent, clock=lambda: current)
     service.hk_gap_snapshot_loader = targeted
+    service.hk_all_snapshot_loader = lambda: pytest.fail("partial fresh coverage must not wait for full-market pagination")
     result = service.run_l1()
     diag = result.diagnostics
     assert requests == [["HK00700", "HK00981"], ["HK00700"]]
@@ -1052,8 +1053,46 @@ def test_hk_merge_refreshes_only_expired_members_and_never_admits_stale_quotes(t
     assert recovery["expired_before_finalisation"] == ["HK00700"]
     assert set(recovery["recovered"]) == ({"HK00700", "HK00981"} if recover else {"HK00981"})
     assert recovery["refresh"]["stale_timestamp_count"] == int(not recover)
+    if not recover:
+        assert recovery["full_market_fallback"] == {
+            "status": "skipped", "reason": "fresh_targeted_quotes_available",
+        }
     cache = json.loads(service.config.hk_cache_path.read_text())["records"]
     assert "HK09988" not in {row["code"] for row in cache}
+
+
+def test_hk_zero_fresh_targeted_coverage_still_uses_full_market_last_resort(tmp_path):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+    calls = []
+
+    def unavailable():
+        raise TimeoutError("connect endpoint unavailable")
+
+    def empty(label, codes):
+        calls.append(label)
+        assert codes == ["HK00700", "HK00981"]
+        return {"is_connect_universe": True, "records": []}
+
+    def broad():
+        calls.append("all_hk")
+        rows = [
+            {"code": code, "name": code, "price": 100, "change_pct": 1,
+             "amount": 1000, "volume": 50, "provider_timestamp": (NOW - timedelta(seconds=age)).isoformat()}
+            for code, age in (("HK00700", 90), ("HK00981", 91), ("HK09988", 0))
+        ]
+        return {"is_full_hk_universe": True, "source": "all_hk", "records": rows}
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
+                       hk_membership_loader=lambda codes: empty("tencent", codes), hk_all_loader=broad)
+    service.hk_gap_snapshot_loader = lambda codes: empty("sina", codes)
+    diag = service.run_l1().diagnostics
+    assert calls == ["tencent", "sina", "tencent", "all_hk"]
+    assert diag["hk_snapshot_source"] == "all_hk"
+    assert diag["hk_snapshot_coverage"]["missing_codes"] == ["HK00981"]
+    gap = diag["hk_quote_gap_recovery"]
+    assert gap["remaining_missing_count"] == 1
+    assert set(gap["recovered"]) == {"HK00700"}
+    assert gap["full_market_fallback"]["stale_timestamp_count"] == 1
 
 
 def test_hk_connect_primary_keeps_invalid_rows_in_expected_coverage(tmp_path):
