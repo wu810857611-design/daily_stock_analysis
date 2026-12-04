@@ -1095,6 +1095,59 @@ def test_hk_zero_fresh_targeted_coverage_still_uses_full_market_last_resort(tmp_
     assert gap["full_market_fallback"]["stale_timestamp_count"] == 1
 
 
+@pytest.mark.parametrize("package,age,amount,expected", [
+    ("hk_l1", 90, 25000, True),
+    ("hk_l1", 91, 25000, False),
+    ("hk_l1", -1, 25000, False),
+    ("hk_l1", 10, None, False),
+    ("hk_basic", 0, 25000, False),
+])
+def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
+    tmp_path, monkeypatch, package, age, amount, expected,
+):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+    for part in ("APP_KEY", "APP_SECRET", "ACCESS_TOKEN"):
+        monkeypatch.setenv(f"MARKET_SCAN_LONGBRIDGE_{part}", "offline-fixture")
+    requests = []
+
+    def quote(symbols):
+        requests.append(symbols)
+        return [
+            {"symbol": symbol, "last_done": 20, "prev_close": 19.5, "volume": 100,
+             "turnover": amount, "timestamp": NOW - timedelta(seconds=age)}
+            for symbol in ("981.HK", "9988.HK")
+        ]
+
+    context = SimpleNamespace(quote=quote, quote_package_details=lambda: [{"key": package}])
+    sdk = SimpleNamespace(
+        Config=SimpleNamespace(from_apikey=lambda *args, **kwargs: object()),
+        QuoteContext=lambda config: context,
+    )
+    monkeypatch.setitem(sys.modules, "longbridge.openapi", sdk)
+
+    def unavailable():
+        raise TimeoutError("connect endpoint unavailable")
+
+    def tencent(codes):
+        rows = [{"code": "HK00700", "name": "TENCENT", "price": 100, "change_pct": 1,
+                 "amount": 1000, "volume": 10, "provider_timestamp": NOW.isoformat()}]
+        return {"is_connect_universe": True, "source": "tencent",
+                "records": rows if "HK00700" in codes else []}
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=unavailable,
+                       hk_membership_loader=tencent)
+    service.hk_gap_snapshot_loader = lambda codes: {"is_connect_universe": True, "source": "sina", "records": []}
+    service.hk_independent_gap_loader = market_scan.build_hk_independent_gap_loader()
+    service.hk_all_snapshot_loader = lambda: pytest.fail("partial fresh coverage must skip all-HK pagination")
+    diag = service.run_l1().diagnostics
+    assert requests == [["981.HK"]]
+    assert diag["hk_snapshot_coverage"]["missing_codes"] == ([] if expected else ["HK00981"])
+    assert diag["hk_snapshot_source"] == ("tencent+longbridge.hk_membership_batch" if expected else "tencent")
+    assert set(diag["hk_quote_gap_recovery"]["independent"]["recovered"]) == ({"HK00981"} if expected else set())
+    rows = json.loads(service.config.hk_cache_path.read_text())["records"]
+    assert {row["code"] for row in rows} == ({"HK00700", "HK00981"} if expected else {"HK00700"})
+
+
 def test_hk_connect_primary_keeps_invalid_rows_in_expected_coverage(tmp_path):
     result = _service(
         tmp_path, qwen=ReviewRecorder(), deepseek=ReviewRecorder(),

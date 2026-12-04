@@ -1421,6 +1421,7 @@ class MarketScanService:
         hk_close_bulk_loader: Optional[Callable[[date, set[str]], dict]] = None,
         hk_close_confirmation_loader: Optional[Callable[[date, set[str]], dict]] = None,
         hk_gap_snapshot_loader: Optional[MembershipSnapshotLoader] = None,
+        hk_independent_gap_loader: Optional[MembershipSnapshotLoader] = None,
         config: Optional[MarketScanConfig] = None,
         clock: Clock = _now_shanghai,
         sleeper: Sleeper = time.sleep,
@@ -1435,6 +1436,7 @@ class MarketScanService:
         self.hk_close_bulk_loader = hk_close_bulk_loader
         self.hk_close_confirmation_loader = hk_close_confirmation_loader
         self.hk_gap_snapshot_loader = hk_gap_snapshot_loader
+        self.hk_independent_gap_loader = hk_independent_gap_loader
         self.history_loader = history_loader
         self.qwen_reviewer = qwen_reviewer
         self.deepseek_reviewer = deepseek_reviewer
@@ -1905,7 +1907,26 @@ class MarketScanService:
                 frame, missing, now, lambda: gap_loader(missing),
                 "is_connect_universe", "hk_gap_snapshot_loader", coverage["covered_count"],
             )
+            independent_loader = self.hk_independent_gap_loader
+            if independent_loader is not None and recovery.get("remaining_missing_count"):
+                after_targeted = _hk_snapshot_coverage(frame, membership_codes)
+                unresolved = after_targeted["missing_codes"]
+                frame, independent = self._recover_hk_snapshot_gaps(
+                    frame, unresolved, now, lambda: independent_loader(unresolved),
+                    "is_connect_universe", "hk_independent_gap_loader", after_targeted["covered_count"],
+                    timeout_seconds=8.0,
+                )
+                recovery["independent"] = independent
+                recovery["remaining_missing_count"] = independent["remaining_missing_count"]
+                if not recovery["recovered"]:
+                    recovery["source"] = ""
+                recovery["recovered"].update(independent["recovered"])
             frame, recovery = self._finalise_hk_membership_quotes(frame, membership_codes, now, recovery)
+            independent = recovery.get("independent") or {}
+            replaced_by_refresh = (recovery.get("refresh") or {}).get("recovered", {})
+            independent_codes = set(independent.get("recovered", {})) - set(replaced_by_refresh)
+            if independent_codes.intersection(recovery.get("recovered", {})):
+                recovery["source"] = "+".join(filter(None, (recovery["source"], independent["source"])))
             if self.hk_all_snapshot_loader is None or not recovery.get("remaining_missing_count"):
                 return frame, recovery
             if _hk_snapshot_coverage(frame, membership_codes)["covered_count"]:
@@ -1975,6 +1996,7 @@ class MarketScanService:
     def _recover_hk_snapshot_gaps(
         self, frame: pd.DataFrame, missing: Sequence[str], now: datetime,
         loader: Optional[SnapshotLoader], proof_flag: str, provider: str, covered_count: int,
+        *, timeout_seconds: Optional[float] = None,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         if not missing or loader is None:
             return frame, {}
@@ -1988,7 +2010,8 @@ class MarketScanService:
         try:
             raw = self._timed_call(
                 loader,
-                timeout_seconds=self.config.snapshot_provider_timeout_seconds,
+                timeout_seconds=(min(timeout_seconds, self.config.snapshot_provider_timeout_seconds)
+                                 if timeout_seconds is not None else self.config.snapshot_provider_timeout_seconds),
                 item_or_symbol=f"{len(missing)}_missing_connect_symbols",
                 provider=provider,
             )
@@ -2006,6 +2029,8 @@ class MarketScanService:
         recovery["source"] = metadata.get("source") or "hk_full_market_provider"
         recovery["provider_errors"] = list(metadata.get("provider_errors") or [])
         recovery["provider_rejection_counts"] = metadata.get("rejection_counts", {})
+        if metadata.get("route_stats"):
+            recovery["provider_routes"] = metadata["route_stats"]
         recovery["missing_normalized_count"] = len(missing) - len(extra)
         if extra.empty or "provider_timestamp" not in extra:
             recovery["invalid_timestamp_count"] = len(extra)

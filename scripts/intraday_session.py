@@ -216,6 +216,7 @@ class RealtimeQuote:
     provider_snapshot_fresh: bool = False
     is_stale: bool = True
     source: str = ""
+    amount: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -876,6 +877,7 @@ def parse_longbridge_batch(
             provider_snapshot_fresh=provider_snapshot_fresh,
             is_stale=not price_time_fresh or price is None,
             source="longbridge_batch",
+            amount=_nonnegative_float(_provider_field(record, "turnover")),
         )
 
     for symbol in requested:
@@ -1167,7 +1169,7 @@ class LongbridgeBatchQuoteFetcher:
                         parse_longbridge_batch(
                             records,
                             chunk,
-                            fetched_at=fetched_at,
+                            fetched_at=now or datetime.now(SHANGHAI_TZ),
                             freshness_seconds=self.freshness_seconds,
                             realtime_entitled=bool(self.realtime_entitled),
                         )

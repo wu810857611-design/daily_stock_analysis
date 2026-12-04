@@ -196,10 +196,24 @@ jobs:
             --trigger-source "${TRIGGER_SOURCE:-unknown}" \
             --github-output "$GITHUB_OUTPUT"
 
+      - name: 安装可选长桥行情 SDK
+        if: steps.slot_guard.outputs.should_run == 'true' && steps.slot_guard.outputs.slot != 'close'
+        env:
+          LONGBRIDGE_SCAN_CONFIGURED: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_KEY != '' && secrets.MARKET_SCAN_LONGBRIDGE_APP_SECRET != '' && secrets.MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN != '' }}
+        run: |
+          if [ "$LONGBRIDGE_SCAN_CONFIGURED" = "true" ]; then
+            python -m pip install --retries 1 --timeout 8 'longbridge>=4.0.5,<5' \
+              || echo "::warning::长桥行情 SDK 安装失败，保留原有取价链路"
+          fi
+
       - name: 执行分层选股（不连接券商）
         id: market_scan
         if: steps.slot_guard.outputs.should_run == 'true'
         shell: bash
+        env:
+          MARKET_SCAN_LONGBRIDGE_APP_KEY: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_KEY }}
+          MARKET_SCAN_LONGBRIDGE_APP_SECRET: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_SECRET }}
+          MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN: ${{ secrets.MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN }}
         run: |
           set +e
           python scripts/market_scan.py \
