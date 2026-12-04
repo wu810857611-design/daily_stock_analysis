@@ -154,6 +154,8 @@ def test_explicit_stop_distance_keeps_structured_echo_and_hk_currency_checks():
     '连续四日涨幅37.79%后换手率高达16.46%，投机情绪过热',
     '连续4个交易日涨跌幅37.79%，仍应观察',
     '连续两日跌幅12.5%，保留回撤风险',
+    '新闻称12月3日收盘90.33港元跌1.58%、主力净流出2.17亿、近5日跌3.93%（未验证检索），与快照101.1HKD口径不同需谨慎',
+    '过去 5 个交易日涨3.93%，提示波动风险',
 ])
 def test_explicit_multiday_window_is_not_a_snapshot_daily_return(text_field, claim):
     candidate = {'code': '603598', 'change_pct': 1.25}
@@ -172,6 +174,9 @@ def test_explicit_multiday_window_is_not_a_snapshot_daily_return(text_field, cla
     '连续四日涨幅37.79%，当前价37.79元',
     '连续四日涨幅37.79%，PE305.57倍',
     '连续四日涨幅3,7.79%',
+    '近5日跌3.93%，当日跌幅3.93%',
+    '近1日跌3.93%',
+    '近5日跌3,93%',
 ])
 def test_multiday_window_does_not_exempt_dates_daily_or_other_numeric_conflicts(claim):
     candidate = {'code': '603598', 'change_pct': 1.25, 'price': 47.66, 'pe': 309.38}

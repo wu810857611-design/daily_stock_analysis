@@ -25,7 +25,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.pushplus_notify import send_markdown  # noqa: E402
 from src.services.hk_connect_membership import load_membership as load_hk_close_membership  # noqa: E402
 from src.services.hkex_daily_quotes import load_daily_quotes as load_hkex_daily_quotes  # noqa: E402
-from src.services.tencent_market_snapshot import load_confirmed_hk_closes, load_sina_hk_membership_snapshot  # noqa: E402
+from src.services.tencent_market_snapshot import (  # noqa: E402
+    HK_QUOTE_FRESHNESS_SECONDS,
+    load_confirmed_hk_closes,
+    load_sina_hk_membership_snapshot,
+)
 from src.services.market_scan_service import (  # noqa: E402
     MARKET_A,
     MARKET_HK,
@@ -1282,6 +1286,52 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapping[str, Any]]]:
+    """Use the scanner's own real-time quote credential, separate from monitor OAuth."""
+    credentials = tuple(os.getenv(f"MARKET_SCAN_LONGBRIDGE_{part}", "").strip() for part in (
+        "APP_KEY", "APP_SECRET", "ACCESS_TOKEN",
+    ))
+    if not all(credentials):
+        return None
+
+    from scripts.intraday_session import LongbridgeBatchQuoteFetcher
+
+    def context():
+        from longbridge.openapi import Config, QuoteContext
+
+        config = Config.from_apikey(*credentials, enable_print_quote_packages=False)
+        return QuoteContext(config)
+
+    fetcher = LongbridgeBatchQuoteFetcher(
+        configured=True, context_factory=context,
+        freshness_seconds=HK_QUOTE_FRESHNESS_SECONDS, recovery_attempts=0,
+    )
+
+    def load(symbols: Sequence[str]) -> Mapping[str, Any]:
+        quotes = fetcher.fetch(symbols)
+        records = []
+        errors = []
+        if not fetcher.realtime_entitled:
+            errors.append(fetcher.last_error.get("error_type") or "realtime_entitlement_missing")
+        else:
+            for code, quote in quotes.items():
+                if quote.source == "longbridge_batch":
+                    records.append({
+                        "code": code, "name": quote.name or code,
+                        "price": quote.price, "change_pct": quote.change_pct,
+                        "volume": quote.volume, "amount": quote.amount,
+                        "provider_timestamp": quote.provider_timestamp,
+                    })
+        # The service owns membership and checks timestamps at receipt
+        # and again before committing the merged snapshot.
+        return {
+            "is_connect_universe": True, "source": "longbridge.hk_membership_batch",
+            "records": records, "provider_errors": errors,
+        }
+
+    return load
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     config = MarketScanConfig(
@@ -1317,6 +1367,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hk_close_bulk_loader=load_hkex_daily_quotes if args.slot == "close" else None,
         hk_close_confirmation_loader=load_confirmed_hk_closes if args.slot == "close" else None,
         hk_gap_snapshot_loader=load_sina_hk_membership_snapshot,
+        hk_independent_gap_loader=build_hk_independent_gap_loader() if args.slot != "close" else None,
         hk_close_daily_loader=default_hk_close_daily_loader if args.slot == "close" else None,
         history_loader=default_history_loader,
         qwen_reviewer=build_litellm_reviewer("qwen"),

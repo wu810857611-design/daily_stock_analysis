@@ -69,6 +69,10 @@ def _matches(field: str, expected: Any, observed: Any) -> bool:
 # "1,199,779,572" is silently read as 1, and malformed groups can match a prefix.
 _NUMBER = r"[+-]?\d+(?:,\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?"
 _VALID_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_MULTIDAY_RETURN_PREFIX = re.compile(
+    r"(?:连续|最近|近|过去)\s*(?:[2-9]|[1-9][0-9]+|[二三四五六七八九两]|"
+    r"[一二三四五六七八九]?十[一二三四五六七八九]?)\s*(?:个?\s*交易)?\s*$"
+)
 _CLAIMS = {
     "change_pct": rf"(?P<label>日(?:内)?(?:涨跌幅|涨幅|跌幅|涨跌)|日涨|日跌|当日涨幅|当日跌幅)\s*(?:约|为|达|达到|了|：|:|=)?\s*(?P<number>{_NUMBER})\s*[%％]",
     "price": rf"(?:快照价|最新价|现价|当前价)\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(港元|港币|人民币|元|HKD|CNY)?",
@@ -262,11 +266,8 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                                    "claim": match.group(0), **context})
                     continue
                 if (field == "change_pct"
-                        and match.group("label") in {"日涨幅", "日跌幅", "日涨跌幅", "日涨跌"}
-                        and re.search(
-                            r"连续\s*(?:[2-9]|[1-9]\d|[二三四五六七八九两]|"
-                            r"[一二三四五六七八九]?十[一二三四五六七八九]?)\s*(?:个\s*交易)?\s*$",
-                            text[max(0, match.start() - 32):match.start()])):
+                        and match.group("label") in {"日涨", "日跌", "日涨幅", "日跌幅", "日涨跌幅", "日涨跌"}
+                        and _MULTIDAY_RETURN_PREFIX.search(text[max(0, match.start() - 32):match.start()])):
                     # An explicit multi-day window is not today's return.
                     # Keep the original risk; echoes and same-sentence daily
                     # claims still undergo their independent numeric checks.
