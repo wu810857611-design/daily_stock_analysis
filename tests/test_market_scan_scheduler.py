@@ -161,7 +161,12 @@ def _market_scan_artifact(payload: Mapping[str, Any], *, member_name: str = "dat
 def test_native_schedule_and_watchdog_share_slot_window(cron, legacy_cron, slot, planned) -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/02-market-scan.yml").read_text())
     assert cron in {item["cron"] for item in workflow[True]["schedule"]}
-    assert all(token in workflow["concurrency"]["group"] for token in (cron, legacy_cron, slot))
+    group = workflow["concurrency"]["group"]
+    if slot == "close":
+        assert all(token in group for token in (cron, legacy_cron, "'close'"))
+    else:
+        assert "'intraday'" in group
+        assert slot not in group and cron not in group and legacy_cron not in group
     for expression in (cron, legacy_cron):
         assert resolve_slot(event_name="schedule", event_schedule=expression, requested_slot="auto") == slot
 

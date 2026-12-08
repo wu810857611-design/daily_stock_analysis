@@ -25,7 +25,8 @@ on:
         type: string
 
 concurrency:
-  group: market-scan-${{ github.ref }}-${{ (github.event.schedule == '20 2 * * 1-5' || github.event.schedule == '30 2 * * 1-5') && 'morning' || (github.event.schedule == '20 6 * * 1-5' || github.event.schedule == '30 6 * * 1-5') && 'afternoon' || (github.event.schedule == '5 11 * * 1-5' || github.event.schedule == '15 11 * * 1-5') && 'close' || inputs.slot || 'manual' }}
+  # All intraday scans on a branch share one rotating OAuth state.
+  group: market-scan-${{ github.ref }}-${{ (inputs.slot == 'close' || github.event.schedule == '5 11 * * 1-5' || github.event.schedule == '15 11 * * 1-5') && 'close' || 'intraday' }}
   cancel-in-progress: false
 
 permissions:
@@ -196,24 +197,71 @@ jobs:
             --trigger-source "${TRIGGER_SOURCE:-unknown}" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: 安装可选长桥行情 SDK
-        if: steps.slot_guard.outputs.should_run == 'true' && steps.slot_guard.outputs.slot != 'close'
+      - name: 准备扫描专用长桥行情授权
+        id: scan_oauth
+        if: >-
+          steps.slot_guard.outputs.should_run == 'true' && steps.slot_guard.outputs.slot != 'close' &&
+          contains(steps.slot_guard.outputs.active_markets, 'hk') &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
         env:
-          LONGBRIDGE_SCAN_CONFIGURED: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_KEY != '' && secrets.MARKET_SCAN_LONGBRIDGE_APP_SECRET != '' && secrets.MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN != '' }}
+          GH_TOKEN: ${{ github.token }}
+          LONGBRIDGE_OAUTH_CLIENT_ID: ${{ vars.MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID }}
+          LONGBRIDGE_OAUTH_TOKEN_CACHE_B64: ${{ secrets.MARKET_SCAN_LONGBRIDGE_OAUTH_TOKEN_CACHE_B64 }}
+          LONGBRIDGE_OAUTH_CACHE_KEY: ${{ secrets.MARKET_SCAN_LONGBRIDGE_OAUTH_CACHE_KEY }}
+          MONITOR_CLIENT_ID: ${{ vars.LONGBRIDGE_OAUTH_CLIENT_ID || secrets.LONGBRIDGE_OAUTH_CLIENT_ID || secrets.LONGBRIDGE_APP_KEY }}
         run: |
-          if [ "$LONGBRIDGE_SCAN_CONFIGURED" = "true" ]; then
-            python -m pip install --retries 1 --timeout 8 'longbridge>=4.0.5,<5' \
-              || echo "::warning::长桥行情 SDK 安装失败，保留原有取价链路"
+          set -euo pipefail
+          SCAN_CLIENT_ID="$(printf '%s' "$LONGBRIDGE_OAUTH_CLIENT_ID" | tr -d '[:space:]')"
+          ORIGINAL_MONITOR_CLIENT_ID="$(printf '%s' "$MONITOR_CLIENT_ID" | tr -d '[:space:]')"
+          if [ -z "$LONGBRIDGE_OAUTH_CLIENT_ID" ] || [ -z "$LONGBRIDGE_OAUTH_TOKEN_CACHE_B64" ] \
+             || [ "$(printf '%s' "$LONGBRIDGE_OAUTH_CACHE_KEY" | wc -c)" -lt 32 ]; then
+            echo "::warning::扫描专用长桥 OAuth 未完整配置，保留原有港股报价链路"
+            exit 0
+          fi
+          if [ "$SCAN_CLIENT_ID" = "$ORIGINAL_MONITOR_CLIENT_ID" ]; then
+            echo "::warning::扫描与分钟监控配置了相同的长桥 OAuth client_id，已停用扫描备用"
+            exit 0
+          fi
+          STATE="$RUNNER_TEMP/market-scan-longbridge-oauth.enc"
+          if ! ARTIFACT_ID="$(timeout 15s gh api --method GET \
+                 "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=market-scan-longbridge-oauth&per_page=100" \
+                 | jq -r --arg branch "$GITHUB_REF_NAME" \
+                    '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $branch)] | sort_by(.created_at, .id) | last | .id // empty')"; then
+            echo "::warning::无法查询扫描 OAuth 刷新状态，避免回退到可能已失效的种子"
+            exit 0
+          fi
+          if [ -n "$ARTIFACT_ID" ] && ! (timeout 15s gh api \
+                 "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" \
+                 > "$STATE.zip" && unzip -p "$STATE.zip" market-scan-longbridge-oauth.enc > "$STATE"); then
+            echo "::warning::未能恢复扫描 OAuth 加密归档，保留原有港股报价链路"
+            exit 0
+          fi
+          if python scripts/longbridge_oauth_state.py restore \
+               --encrypted "$STATE" --report reports/market_scan_longbridge_restore.json \
+             && jq -e '.status == "restored"' reports/market_scan_longbridge_restore.json > /dev/null; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::扫描 OAuth 无有效缓存，保留原有港股报价链路"
           fi
 
-      - name: 执行分层选股（不连接券商）
+      - name: 安装扫描专用长桥行情 SDK
+        id: scan_oauth_sdk
+        if: steps.scan_oauth.outputs.ready == 'true'
+        run: |
+          if timeout 30s python -m pip install --retries 1 --timeout 8 'longbridge>=4.0.5,<5' \
+             && python -c 'from longbridge.openapi import OAuthBuilder'; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::长桥 OAuth 行情 SDK 不可用，保留原有港股报价链路"
+          fi
+
+      - name: 执行分层选股（仅模拟）
         id: market_scan
         if: steps.slot_guard.outputs.should_run == 'true'
         shell: bash
         env:
-          MARKET_SCAN_LONGBRIDGE_APP_KEY: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_KEY }}
-          MARKET_SCAN_LONGBRIDGE_APP_SECRET: ${{ secrets.MARKET_SCAN_LONGBRIDGE_APP_SECRET }}
-          MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN: ${{ secrets.MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN }}
+          MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID: ${{ steps.scan_oauth_sdk.outputs.ready == 'true' && vars.MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID || '' }}
         run: |
           set +e
           python scripts/market_scan.py \
@@ -244,6 +292,31 @@ jobs:
           SCAN_EXIT_CODE=$?
           echo "exit_code=$SCAN_EXIT_CODE" >> "$GITHUB_OUTPUT"
           exit 0
+
+      - name: 保存扫描专用长桥 OAuth 刷新状态
+        id: save_scan_oauth
+        if: ${{ always() && steps.scan_oauth_sdk.outputs.ready == 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          LONGBRIDGE_OAUTH_CLIENT_ID: ${{ vars.MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID }}
+          LONGBRIDGE_OAUTH_TOKEN_CACHE_B64: ${{ secrets.MARKET_SCAN_LONGBRIDGE_OAUTH_TOKEN_CACHE_B64 }}
+          LONGBRIDGE_OAUTH_CACHE_KEY: ${{ secrets.MARKET_SCAN_LONGBRIDGE_OAUTH_CACHE_KEY }}
+        run: |
+          python scripts/longbridge_oauth_state.py save \
+            --encrypted "$RUNNER_TEMP/market-scan-longbridge-oauth.enc" \
+            --report reports/market_scan_longbridge_save.json
+
+      - name: 归档扫描 OAuth 加密状态
+        if: ${{ always() && steps.save_scan_oauth.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: market-scan-longbridge-oauth
+          path: ${{ runner.temp }}/market-scan-longbridge-oauth.enc
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
 
       - name: 标记本时段扫描成功
         if: steps.slot_guard.outputs.should_run == 'true' && steps.market_scan.outputs.exit_code == '0'
@@ -285,6 +358,7 @@ jobs:
             reports/market_scan.md
             reports/market_scan.json
             reports/market_scan_slot_guard.json
+            reports/market_scan_longbridge_*.json
             data/market_scan/runtime.json
           if-no-files-found: warn
           retention-days: 90

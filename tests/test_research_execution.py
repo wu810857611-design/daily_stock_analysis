@@ -1,4 +1,5 @@
 import multiprocessing
+from multiprocessing.process import BaseProcess
 import os
 from pathlib import Path
 import signal
@@ -37,6 +38,28 @@ def test_exception_and_budget_exhaustion_are_explicit():
         run_isolated(lambda: 1 / 0, 2)
     with pytest.raises(ResearchCallError, match="WorkerExited"):
         run_isolated(lambda: os._exit(3), 2)
+
+
+def test_concurrent_isolated_calls_do_not_overlap_process_creation(monkeypatch):
+    original_start = BaseProcess.start
+    both_ready = threading.Barrier(2)
+    process_creation = threading.Lock()
+
+    def guarded_start(process):
+        assert process_creation.acquire(blocking=False), "overlapping process creation"
+        try:
+            time.sleep(0.05)
+            original_start(process)
+        finally:
+            process_creation.release()
+
+    def call(value):
+        both_ready.wait(timeout=2)
+        return run_isolated(lambda: value, 2)
+
+    monkeypatch.setattr(BaseProcess, "start", guarded_start)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(call, ("qwen", "deepseek"))) == ["qwen", "deepseek"]
 
 
 def test_requests_connect_and_read_deadlines_are_local_to_worker():
