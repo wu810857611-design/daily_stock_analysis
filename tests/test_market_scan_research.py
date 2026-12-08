@@ -212,8 +212,16 @@ def test_official_index_is_preserved_without_claiming_document_review(configured
 def test_official_index_uses_calendar_boundary_only_for_mainland_date_markers(
     configured, monkeypatch, code, published, expected,
 ):
+    from src.config import get_config
     from src.services.research_evidence import cninfo_announcement_index
 
+    # This test exercises announcement dates, including worker result handoff.
+    # Keep unrelated Yahoo requests and sub-second scheduling out of the fixture.
+    config = get_config()
+    config.enable_fundamental_pipeline = False
+    config.fundamental_stage_timeout_seconds = 3.0
+    config.fundamental_fetch_timeout_seconds = 1.0
+    monkeypatch.setattr("src.config.get_config", lambda: config)
     as_of = datetime.fromisoformat("2026-11-17T14:45:00+08:00")
 
     class FrozenDatetime(datetime):
@@ -240,7 +248,7 @@ def test_official_index_uses_calendar_boundary_only_for_mainland_date_markers(
     monkeypatch.setattr("src.services.research_evidence._cninfo_json", index_response)
     monkeypatch.setattr("src.services.market_scan_research.cninfo_announcement_index", cninfo_announcement_index)
     monkeypatch.setattr("src.services.market_scan_research.announcement_excerpt", excerpt)
-    result = ScanResearchCollector(2)({"code": code, "name": "测试公司"})["announcements"]
+    result = ScanResearchCollector(5)({"code": code, "name": "测试公司"})["announcements"]
     assert result["query"]["returned_rows"] == 1
     if expected is None:
         assert result["status"] == "invalid_payload"
