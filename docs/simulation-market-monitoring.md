@@ -172,7 +172,7 @@ Longbridge 官方字段中的 `timestamp` 是“最新价格时间”而不是�
 陈旧、缺时间戳或缺成交数据的标的会从本轮候选中排除，并记录请求数、新鲜覆盖数和
 主/备用入口统计。盘中定向补数只补仍缺失、具备同日提供方时间戳且通过 90 秒时效和
 量价校验的成员。有有效定向报价时直接完成汇总，避免等待全港分页耗尽已有报价的有效期。
-若扫描任务配置了独立的长桥 Legacy 实时行情凭据，新浪定向补价后仅查询剩余缺口，
+若扫描任务配置了独立的长桥只读行情 OAuth，新浪定向补价后仅查询剩余缺口，
 然后执行腾讯刷新及最终时效复查。长桥调用最多等待 8 秒，仅接受已获港股实时行情
 权限、具有当日真实成交时间戳和有效量价的报价。拒绝未来和超过 90 秒的报价。
 未配置、无权限或调用失败时仍可使用原链路，覆盖不足继续按观察处理。
@@ -498,7 +498,9 @@ Level-2 只允许使用交易所授权、持牌数据商或用户本人账户已
 | `LONGBRIDGE_OAUTH_CLIENT_ID` | - | 港股实时 L1 的 OAuth client_id（Variable 或 Secret） |
 | `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | - | 港股实时 L1 的 OAuth token cache 启动种子（Secret） |
 | `LONGBRIDGE_OAUTH_CACHE_KEY` | - | 加密持久化 SDK 自动刷新后 OAuth cache 的独立随机密钥（Secret） |
-| `MARKET_SCAN_LONGBRIDGE_APP_KEY` / `MARKET_SCAN_LONGBRIDGE_APP_SECRET` / `MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN` | - | 全市场扫描独立使用的长桥 Legacy 行情凭据（Secret）。三项齐全且有港股实时行情权限时启用。分钟监控沿用自己的 OAuth |
+| `MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID` | - | 盘中市场扫描专用的只读行情 OAuth client_id（Variable），使用独立于分钟监控的客户端 |
+| `MARKET_SCAN_LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | - | 扫描 OAuth 缓存的 base64 启动种子（Secret） |
+| `MARKET_SCAN_LONGBRIDGE_OAUTH_CACHE_KEY` | - | 加密扫描 OAuth 刷新状态的独立随机密钥（Secret，至少 32 字节） |
 | `MARKET_SCAN_TOP_A_HISTORY` | `40` | 进入历史计算的 A 股数量 |
 | `MARKET_SCAN_TOP_HK_HISTORY` | `20` | 进入历史计算的港股通数量 |
 | `MARKET_SCAN_FINAL_TOP_N` | `12` | 进入双模型复核的最多数量 |
@@ -513,6 +515,13 @@ Level-2 只允许使用交易所授权、持牌数据商或用户本人账户已
 | `MARKET_SCAN_RESEARCH_SYMBOL_TIMEOUT_SECONDS` | `30` | 单只候选非关键研究补证预算；超时只记数据缺口 |
 | `MARKET_SCAN_RESEARCH_STAGE_TIMEOUT_SECONDS` | `300` | 最终候选研究补证批次总预算 |
 | `MARKET_SCAN_TOTAL_TIMEOUT_SECONDS` | `1800` | 应用层整轮预算（30分钟），必须早于 Actions 75分钟硬超时与盘中迟到边界 |
+
+配置扫描专用长桥授权时，在长桥创建独立 OAuth 客户端，同意页仅选择行情。准备授权时使用
+`python scripts/generate_longbridge_oauth_token.py --client-id <扫描客户端ID> --require-hk-realtime`
+校验港股实时行情权限，将脚本生成的专用缓存按上表保存为 GitHub Secret。分钟监控和扫描
+各自保存 SDK 刷新的令牌。扫描工作流仅在默认分支的港股盘中场次加载专用缓存，将加密状态
+单独归档供下一场恢复。切换前若配置了旧版 `MARKET_SCAN_LONGBRIDGE_APP_KEY`、
+`MARKET_SCAN_LONGBRIDGE_APP_SECRET`、`MARKET_SCAN_LONGBRIDGE_ACCESS_TOKEN`，需迁移到表中的 OAuth 配置。
 
 扫描会把当前阶段、序号/标的、provider、开始时间、耗时、尝试次数、预算、结果和异常类型写入结构化日志，并持续原子更新 `data/market_scan/runtime.json`。单个 provider 或标的超时会进入既有 fallback、数据缺口或安全排除；关键阶段或整轮预算耗尽时主动以失败关闭并保留最后执行上下文，不把缺失数据当成通过。
 

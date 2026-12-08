@@ -1106,8 +1106,12 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
     tmp_path, monkeypatch, package, age, amount, expected,
 ):
     _service(tmp_path, qwen=None, deepseek=None).run_l1()
-    for part in ("APP_KEY", "APP_SECRET", "ACCESS_TOKEN"):
-        monkeypatch.setenv(f"MARKET_SCAN_LONGBRIDGE_{part}", "offline-fixture")
+    monkeypatch.setenv("MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID", "scanner-fixture")
+    monkeypatch.setenv("LONGBRIDGE_OAUTH_CLIENT_ID", "monitor-fixture")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    token_dir = tmp_path / ".longbridge" / "openapi" / "tokens"
+    token_dir.mkdir(parents=True)
+    (token_dir / "scanner-fixture").write_text('{"access_token":"offline-fixture"}')
     requests = []
 
     def quote(symbols):
@@ -1119,8 +1123,19 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
         ]
 
     context = SimpleNamespace(quote=quote, quote_package_details=lambda: [{"key": package}])
+
+    def oauth_builder(client_id):
+        assert client_id == "scanner-fixture"
+        return SimpleNamespace(build=lambda _callback: "scanner-oauth")
+
+    def from_oauth(oauth, *, enable_print_quote_packages):
+        assert oauth == "scanner-oauth"
+        assert enable_print_quote_packages is False
+        return object()
+
     sdk = SimpleNamespace(
-        Config=SimpleNamespace(from_apikey=lambda *args, **kwargs: object()),
+        Config=SimpleNamespace(from_oauth=from_oauth),
+        OAuthBuilder=oauth_builder,
         QuoteContext=lambda config: context,
     )
     monkeypatch.setitem(sys.modules, "longbridge.openapi", sdk)
@@ -1146,6 +1161,32 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
     assert set(diag["hk_quote_gap_recovery"]["independent"]["recovered"]) == ({"HK00981"} if expected else set())
     rows = json.loads(service.config.hk_cache_path.read_text())["records"]
     assert {row["code"] for row in rows} == ({"HK00700", "HK00981"} if expected else {"HK00700"})
+
+
+@pytest.mark.parametrize("cache_exists", [False, True])
+def test_hk_gap_oauth_never_logs_in_interactively(tmp_path, monkeypatch, capsys, cache_exists):
+    monkeypatch.setenv("MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID", "scanner-fixture")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    token_dir = tmp_path / ".longbridge" / "openapi" / "tokens"
+    token_dir.mkdir(parents=True)
+    (token_dir / "monitor-fixture").write_text('{"access_token":"monitor-only"}')
+    if cache_exists:
+        (token_dir / "scanner-fixture").write_text('{"access_token":"expired-scanner"}')
+
+    def oauth_builder(client_id):
+        assert cache_exists and client_id == "scanner-fixture"
+        return SimpleNamespace(build=lambda callback: callback("https://example.test/private-authorization"))
+
+    sdk = SimpleNamespace(
+        OAuthBuilder=oauth_builder,
+        Config=SimpleNamespace(),
+        QuoteContext=lambda _config: pytest.fail("scan must not connect without scanner authorization"),
+    )
+    monkeypatch.setitem(sys.modules, "longbridge.openapi", sdk)
+    payload = market_scan.build_hk_independent_gap_loader()(["HK00981"])
+    assert payload["records"] == []
+    assert payload["provider_errors"] == ["RuntimeError"]
+    assert "private-authorization" not in capsys.readouterr().err
 
 
 def test_hk_connect_primary_keeps_invalid_rows_in_expected_coverage(tmp_path):

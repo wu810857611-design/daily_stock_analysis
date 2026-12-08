@@ -13,6 +13,7 @@ import pickle
 import signal
 import socket
 import tempfile
+import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -20,6 +21,18 @@ from typing import Any, Callable
 
 
 _PROGRESS: ContextVar[dict | None] = ContextVar("scan_execution_progress", default=None)
+_FORK_START_LOCK = threading.Lock()
+
+
+def _reset_fork_start_lock() -> None:
+    global _FORK_START_LOCK
+    _FORK_START_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_fork_start_lock)
+
+
 _CALL_PHASES = {
     "worker_started", "transport_setup_started", "callback_started", "callback_completed",
     "worker_error", "sdk_import_started", "sdk_ready", "sdk_call_started",
@@ -191,7 +204,17 @@ def run_isolated(callback: Callable[[], Any], timeout_seconds: float, *,
         )
         deadline_exceeded = False
         try:
-            process.start()
+            # Overlapping forks can trip a dependency's descriptor-ownership
+            # guard. Serialize process creation while leaving calls parallel.
+            remaining = max(0.0, timeout_seconds - (time.monotonic() - started))
+            if not _FORK_START_LOCK.acquire(timeout=remaining):
+                raise ResearchCallError("TimeoutError")
+            try:
+                if time.monotonic() - started >= timeout_seconds:
+                    raise ResearchCallError("TimeoutError")
+                process.start()
+            finally:
+                _FORK_START_LOCK.release()
             process.join(max(0.0, timeout_seconds - (time.monotonic() - started)))
             if process.is_alive():
                 deadline_exceeded = True

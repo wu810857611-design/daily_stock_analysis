@@ -1287,19 +1287,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapping[str, Any]]]:
-    """Use the scanner's own real-time quote credential, separate from monitor OAuth."""
-    credentials = tuple(os.getenv(f"MARKET_SCAN_LONGBRIDGE_{part}", "").strip() for part in (
-        "APP_KEY", "APP_SECRET", "ACCESS_TOKEN",
-    ))
-    if not all(credentials):
+    """Use the scanner's separately authorized, non-interactive quote context."""
+    client_id = os.getenv("MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID", "").strip()
+    if not client_id:
         return None
 
     from scripts.intraday_session import LongbridgeBatchQuoteFetcher
+    from scripts.longbridge_oauth_state import oauth_cache_path
 
     def context():
-        from longbridge.openapi import Config, QuoteContext
+        from longbridge.openapi import Config, OAuthBuilder, QuoteContext
 
-        config = Config.from_apikey(*credentials, enable_print_quote_packages=False)
+        if not oauth_cache_path(client_id).is_file():
+            raise RuntimeError("扫描专用长桥 OAuth 缓存缺失")
+
+        def require_reauthorization(_url: str) -> None:
+            raise RuntimeError("扫描专用长桥 OAuth 需要重新授权")
+
+        oauth = OAuthBuilder(client_id).build(require_reauthorization)
+        config = Config.from_oauth(oauth, enable_print_quote_packages=False)
         return QuoteContext(config)
 
     fetcher = LongbridgeBatchQuoteFetcher(

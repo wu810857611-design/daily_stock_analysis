@@ -41,7 +41,7 @@ def _client_id() -> str:
     return ""
 
 
-def _cache_path(client_id: str) -> Path:
+def oauth_cache_path(client_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", client_id):
         raise OAuthStateError("Longbridge OAuth client_id 格式不安全")
     return Path.home() / ".longbridge" / "openapi" / "tokens" / client_id
@@ -157,7 +157,7 @@ def restore_state(
     if not client_id:
         return result
 
-    target = cache_path or _cache_path(client_id)
+    target = cache_path or oauth_cache_path(client_id)
     bootstrap_error: Optional[OAuthStateError] = None
     try:
         bootstrap = _bootstrap_payload()
@@ -242,7 +242,7 @@ def save_state(
         result["status"] = "skipped_missing_key"
         return result
 
-    target = cache_path or _cache_path(client_id)
+    target = cache_path or oauth_cache_path(client_id)
     try:
         cache_payload = target.read_bytes()
         _validate_cache(cache_payload)
