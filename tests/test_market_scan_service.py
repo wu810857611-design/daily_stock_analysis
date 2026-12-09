@@ -18,7 +18,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from scripts import market_scan_reviewer_smoke
+from scripts import intraday_session, market_scan_reviewer_smoke
 from scripts import market_scan
 from scripts.market_scan import (
     MARKET_SCAN_REVIEW_SYSTEM_PROMPT,
@@ -1061,6 +1061,64 @@ def test_hk_merge_refreshes_only_expired_members_and_never_admits_stale_quotes(t
     assert "HK09988" not in {row["code"] for row in cache}
 
 
+@pytest.mark.parametrize("refresh_age,elapsed,expected_price", [(1, 3, 101), (90, 1, 100)])
+def test_hk_refresh_includes_expiring_quotes_and_never_replaces_with_older_price(
+    tmp_path, refresh_age, elapsed, expected_price,
+):
+    current = NOW
+    requests = []
+
+    def row(code, price, age):
+        return {"code": code, "name": code, "price": price, "change_pct": 1,
+                "amount": 1000, "volume": 50,
+                "provider_timestamp": (current - timedelta(seconds=age)).isoformat()}
+
+    def tencent(codes):
+        nonlocal current
+        requests.append(codes)
+        if len(requests) == 1:
+            records = [row("HK00700", 100, 88), row("HK00981", 20, 0)]
+        else:
+            current += timedelta(seconds=elapsed)
+            records = [row("HK00700", 101, refresh_age)]
+        return {"is_connect_universe": True, "source": "tencent", "records": records}
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_membership_loader=tencent,
+                       clock=lambda: current)
+    service.hk_gap_snapshot_loader = lambda _: pytest.fail("The first snapshot covers both members")
+    result = service.run_l1()
+    assert requests == [["HK00700", "HK00981"], ["HK00700"]]
+    assert result.diagnostics["hk_snapshot_coverage"]["covered_count"] == 2
+    assert result.diagnostics["hk_quote_gap_recovery"]["refresh"]["expiring_requested_count"] == 1
+    assert result.diagnostics["hk_snapshot_source"] == "tencent"
+    cache = json.loads(service.config.hk_cache_path.read_text())
+    assert {row["code"]: row["price"] for row in cache["records"]}["HK00700"] == expected_price
+
+
+def test_hk_intraday_known_connect_throttle_does_not_retry_or_accept_undated_cache(tmp_path):
+    _service(tmp_path, qwen=None, deepseek=None).run_l1()
+    attempts = []
+
+    class Push2RateLimitError(RuntimeError):
+        pass
+
+    def throttled():
+        attempts.append("eastmoney")
+        raise Push2RateLimitError("temporarily rate limited")
+
+    def unavailable(_codes):
+        raise TimeoutError("timestamped quotes unavailable")
+
+    service = _service(tmp_path, qwen=None, deepseek=None, hk_loader=throttled,
+                       hk_membership_loader=unavailable, config_overrides={"snapshot_retries": 2})
+    service.hk_gap_snapshot_loader = unavailable
+    result = service.run_l1()
+    assert attempts == ["eastmoney"]
+    assert result.diagnostics["hk_snapshot_coverage"]["expected_count"] == 2
+    assert result.diagnostics["hk_snapshot_coverage"]["covered_count"] == 0
+    assert not result.hk_candidates
+
+
 def test_hk_zero_fresh_targeted_coverage_still_uses_full_market_last_resort(tmp_path):
     _service(tmp_path, qwen=None, deepseek=None).run_l1()
     calls = []
@@ -1105,6 +1163,12 @@ def test_hk_zero_fresh_targeted_coverage_still_uses_full_market_last_resort(tmp_
 def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
     tmp_path, monkeypatch, package, age, amount, expected,
 ):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(intraday_session, "datetime", FixedDateTime)
     _service(tmp_path, qwen=None, deepseek=None).run_l1()
     monkeypatch.setenv("MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID", "scanner-fixture")
     monkeypatch.setenv("LONGBRIDGE_OAUTH_CLIENT_ID", "monitor-fixture")
@@ -1118,7 +1182,7 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
         requests.append(symbols)
         return [
             {"symbol": symbol, "last_done": 20, "prev_close": 19.5, "volume": 100,
-             "turnover": amount, "timestamp": NOW - timedelta(seconds=age)}
+             "turnover": amount, "timestamp": (NOW - timedelta(seconds=age)).timestamp()}
             for symbol in ("981.HK", "9988.HK")
         ]
 
@@ -1158,7 +1222,10 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
     assert requests == [["981.HK"]]
     assert diag["hk_snapshot_coverage"]["missing_codes"] == ([] if expected else ["HK00981"])
     assert diag["hk_snapshot_source"] == ("tencent+longbridge.hk_membership_batch" if expected else "tencent")
-    assert set(diag["hk_quote_gap_recovery"]["independent"]["recovered"]) == ({"HK00981"} if expected else set())
+    independent = diag["hk_quote_gap_recovery"]["independent"]
+    assert set(independent["recovered"]) == ({"HK00981"} if expected else set())
+    assert independent["live_snapshot_count"] == int(package == "hk_l1")
+    assert independent["stale_price_at_receipt_count"] == int(package == "hk_l1" and age > 90)
     rows = json.loads(service.config.hk_cache_path.read_text())["records"]
     assert {row["code"] for row in rows} == ({"HK00700", "HK00981"} if expected else {"HK00700"})
 

@@ -49,6 +49,7 @@ from src.services.tencent_market_snapshot import HK_CLOSE_CONFIRMATION_SOURCE, H
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 HK_CLOSE_DAILY_SOURCE = "akshare.stock_hk_hist"
+HK_FINAL_QUOTE_REFRESH_SECONDS = 5.0
 HK_CLOSE_DAILY_BUDGET_SECONDS = 30.0
 HK_CLOSE_CONFIRMATION_BUDGET_SECONDS = 65.0
 HK_CLOSE_MEMBERSHIP_BUDGET_SECONDS = 35.0
@@ -594,6 +595,18 @@ def _hk_rows_for_session(frame: pd.DataFrame, now: datetime, fetched_at: Any) ->
     close_start = auction_end.replace(minute=0)
     stamps = pd.to_datetime(frame["provider_timestamp"].fillna("").map(_parse_datetime), utc=True)
     return frame.loc[stamps.between(close_start, fetched + timedelta(seconds=30))]
+
+
+def _fresh_hk_intraday_rows(frame: pd.DataFrame, observed_at: datetime) -> pd.DataFrame:
+    if frame.empty or "provider_timestamp" not in frame:
+        return frame.iloc[:0]
+    local = observed_at.astimezone(SHANGHAI_TZ)
+    oldest = max(local - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS),
+                 local.replace(hour=0, minute=0, second=0, microsecond=0))
+    stamps = pd.to_datetime(frame["provider_timestamp"].map(_parse_datetime), utc=True)
+    numbers = frame[["price", "change_pct", "volume", "amount"]]
+    usable = np.isfinite(numbers).all(axis=1) & numbers[["price", "volume", "amount"]].gt(0).all(axis=1)
+    return frame.loc[stamps.between(oldest, local) & usable]
 
 
 def _hk_snapshot_coverage(
@@ -1949,32 +1962,35 @@ class MarketScanService:
     def _finalise_hk_membership_quotes(
         self, frame: pd.DataFrame, membership_codes: set[str], now: datetime, recovery: Dict[str, Any],
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """Refresh remaining gaps once and enforce freshness at the merge boundary."""
-        def fresh_rows(rows: pd.DataFrame) -> pd.DataFrame:
-            if rows.empty or "provider_timestamp" not in rows:
-                return rows.iloc[:0]
-            current = self.clock().astimezone(SHANGHAI_TZ)
-            stamps = pd.to_datetime(rows["provider_timestamp"].map(_parse_datetime), utc=True)
-            oldest = max(current - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS),
-                         current.replace(hour=0, minute=0, second=0, microsecond=0))
-            return rows.loc[stamps.between(oldest, current)]
-
-        accepted = fresh_rows(frame)
+        """Refresh gaps and prices that could expire during that same refresh."""
+        checked_at = self.clock()
+        accepted = _fresh_hk_intraday_rows(frame, checked_at)
         aged = sorted(set(frame["code"]) - set(accepted["code"]))
         coverage = _hk_snapshot_coverage(accepted, membership_codes)
         missing = coverage["missing_codes"]
-        if not missing:
-            return accepted, recovery
-
-        refresh = self.hk_membership_snapshot_loader
-        if refresh is not None:
-            frame, refreshed = self._recover_hk_snapshot_gaps(
-                accepted, missing, now, lambda: refresh(missing),
-                "is_connect_universe", "hk_membership_quote_refresh", coverage["covered_count"],
-            )
+        refreshed: Dict[str, Any] = {}
+        if self.hk_membership_snapshot_loader is not None:
+            budget = min(HK_FINAL_QUOTE_REFRESH_SECONDS, self.config.snapshot_provider_timeout_seconds)
+            expiring_at = checked_at - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS - budget)
+            expiring = {
+                code: stamp for code, value in zip(accepted["code"], accepted.get("provider_timestamp", ()))
+                if (stamp := _parse_datetime(value)) is not None and stamp <= expiring_at
+            }
+            requested = sorted(set(missing) | expiring.keys())
         else:
-            frame, refreshed = accepted, {}
-        final = fresh_rows(frame)
+            requested = []
+        if requested:
+            refresh = self.hk_membership_snapshot_loader
+            assert refresh is not None
+            frame, refreshed = self._recover_hk_snapshot_gaps(
+                accepted, requested, now, lambda: refresh(requested),
+                "is_connect_universe", "hk_membership_quote_refresh", coverage["covered_count"],
+                timeout_seconds=budget, newer_than=expiring,
+            )
+            refreshed["expiring_requested_count"] = len(expiring)
+            final = _fresh_hk_intraday_rows(frame, self.clock())
+        else:
+            frame = final = accepted
         final_codes = set(final["code"])
         final_coverage = _hk_snapshot_coverage(final, membership_codes)
         accepted_recovery = {
@@ -1997,6 +2013,7 @@ class MarketScanService:
         self, frame: pd.DataFrame, missing: Sequence[str], now: datetime,
         loader: Optional[SnapshotLoader], proof_flag: str, provider: str, covered_count: int,
         *, timeout_seconds: Optional[float] = None,
+        newer_than: Optional[Mapping[str, datetime]] = None,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         if not missing or loader is None:
             return frame, {}
@@ -2029,6 +2046,9 @@ class MarketScanService:
         recovery["source"] = metadata.get("source") or "hk_full_market_provider"
         recovery["provider_errors"] = list(metadata.get("provider_errors") or [])
         recovery["provider_rejection_counts"] = metadata.get("rejection_counts", {})
+        if "live_snapshot_count" in metadata:
+            recovery["live_snapshot_count"] = metadata["live_snapshot_count"]
+            recovery["stale_price_at_receipt_count"] = metadata["stale_price_at_receipt_count"]
         if metadata.get("route_stats"):
             recovery["provider_routes"] = metadata["route_stats"]
         recovery["missing_normalized_count"] = len(missing) - len(extra)
@@ -2055,6 +2075,12 @@ class MarketScanService:
         recovery["stale_timestamp_count"] = int(ages.gt(HK_QUOTE_FRESHNESS_SECONDS).sum())
         recovery["invalid_quote_values_count"] = int((fresh & ~usable).sum())
         extra = extra.loc[fresh & usable].assign(is_connect=True)
+        if newer_than and not extra.empty:
+            existing = pd.to_datetime(extra["code"].map(newer_than), utc=True)
+            incoming = pd.to_datetime(extra["provider_timestamp"].map(_parse_datetime), utc=True)
+            improves = existing.isna() | incoming.gt(existing)
+            recovery["non_improving_timestamp_count"] = int((~improves).sum())
+            extra = extra.loc[improves]
         if extra.empty:
             return frame, recovery
 
@@ -2069,6 +2095,9 @@ class MarketScanService:
         self._begin_stage(
             "hk_connect_snapshot", self.config.snapshot_stage_timeout_seconds
         )
+        intraday_targeted = (self.hk_gap_snapshot_loader is not None
+                             and self.hk_membership_snapshot_loader is not None
+                             and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10))
         provider_errors: List[str] = []
         for attempt in range(self.config.snapshot_retries):
             if attempt:
@@ -2110,6 +2139,9 @@ class MarketScanService:
                     "membership_codes": sorted(set(frame["code"].astype(str))),
                 }
                 self._write_hk_membership_cache(cache_payload)
+                if intraday_targeted:
+                    # Connect's component feed proves membership, not per-symbol price time.
+                    break
                 frame = _hk_rows_for_session(frame, self.clock(), metadata["fetched_at"])
                 if frame.empty:
                     raise MarketScanError("no verified closing-session HK quotes")
@@ -2130,6 +2162,8 @@ class MarketScanService:
                 if isinstance(exc, MarketScanDeadlineExceeded) and exc.scope == "total":
                     raise
                 provider_errors.append(f"connect:{type(exc).__name__}:{exc}")
+                if intraday_targeted and type(exc).__name__ == "Push2RateLimitError":
+                    break
 
         membership = self._read_hk_membership_cache(now)
         if membership is not None and self.hk_membership_snapshot_loader is not None:
@@ -2159,8 +2193,6 @@ class MarketScanService:
                     frame = _normalise_snapshot(frame_raw, market=MARKET_HK, now=now)
                     frame = frame[frame["code"].isin(membership_codes)].copy()
                     frame = _hk_rows_for_session(frame, self.clock(), metadata["fetched_at"])
-                    intraday_targeted = (self.hk_gap_snapshot_loader is not None
-                                         and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10))
                     if frame.empty and not intraday_targeted:
                         raise MarketScanError(
                             "HK membership quote fallback returned no fresh constituents"
@@ -2259,6 +2291,8 @@ class MarketScanService:
                     frame = _normalise_snapshot(frame_raw, market=MARKET_HK, now=now)
                     frame = frame[frame["code"].isin(membership_codes)].copy()
                     frame = _hk_rows_for_session(frame, self.clock(), metadata["fetched_at"])
+                    if intraday_targeted:
+                        frame = _fresh_hk_intraday_rows(frame, self.clock())
                     if frame.empty:
                         raise MarketScanError(
                             "HK quote fallback had no overlap with cached Connect membership"
@@ -2334,6 +2368,8 @@ class MarketScanService:
             if membership is not None:
                 membership_codes, membership_metadata = membership
                 metadata.update(membership_metadata, membership_codes=sorted(membership_codes))
+            if intraday_targeted:
+                frame = _fresh_hk_intraday_rows(frame, self.clock())
             return frame, metadata, False, ""
 
         reason = "港股通成分数据不可用或缓存过期，已安全停止本轮主动推送"

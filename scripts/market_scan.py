@@ -1317,11 +1317,16 @@ def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapp
         quotes = fetcher.fetch(symbols)
         records = []
         errors = []
+        live_snapshot_count = stale_price_at_receipt_count = 0
         if not fetcher.realtime_entitled:
             errors.append(fetcher.last_error.get("error_type") or "realtime_entitlement_missing")
         else:
             for code, quote in quotes.items():
                 if quote.source == "longbridge_batch":
+                    if quote.provider_snapshot_fresh:
+                        live_snapshot_count += 1
+                        if quote.stale_seconds is not None and quote.stale_seconds > HK_QUOTE_FRESHNESS_SECONDS:
+                            stale_price_at_receipt_count += 1
                     records.append({
                         "code": code, "name": quote.name or code,
                         "price": quote.price, "change_pct": quote.change_pct,
@@ -1333,6 +1338,8 @@ def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapp
         return {
             "is_connect_universe": True, "source": "longbridge.hk_membership_batch",
             "records": records, "provider_errors": errors,
+            "live_snapshot_count": live_snapshot_count,
+            "stale_price_at_receipt_count": stale_price_at_receipt_count,
         }
 
     return load
