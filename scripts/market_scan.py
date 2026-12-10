@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -36,6 +36,7 @@ from src.services.market_scan_service import (  # noqa: E402
     MarketScanConfig,
     MarketScanDeadlineExceeded,
     MarketScanService,
+    _call_with_hard_timeout,
     default_a_snapshot_loader,
     default_history_loader,
     default_hk_all_snapshot_loader,
@@ -1286,7 +1287,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapping[str, Any]]]:
+def build_hk_independent_gap_loader() -> Optional[ScanLongbridgeQuotes]:
     """Use the scanner's separately authorized, non-interactive quote context."""
     client_id = os.getenv("MARKET_SCAN_LONGBRIDGE_OAUTH_CLIENT_ID", "").strip()
     if not client_id:
@@ -1313,36 +1314,98 @@ def build_hk_independent_gap_loader() -> Optional[Callable[[Sequence[str]], Mapp
         freshness_seconds=HK_QUOTE_FRESHNESS_SECONDS, recovery_attempts=0,
     )
 
-    def load(symbols: Sequence[str]) -> Mapping[str, Any]:
-        quotes = fetcher.fetch(symbols)
+    return ScanLongbridgeQuotes(fetcher)
+
+
+class ScanLongbridgeQuotes:
+    def __init__(self, fetcher):
+        self.fetcher = fetcher
+
+    def __call__(self, symbols: Sequence[str]) -> Mapping[str, Any]:
+        quotes = self.fetcher.fetch(symbols)
         records = []
         errors = []
-        live_snapshot_count = stale_price_at_receipt_count = 0
-        if not fetcher.realtime_entitled:
-            errors.append(fetcher.last_error.get("error_type") or "realtime_entitlement_missing")
+        stale = {}
+        live_snapshot_count = future_count = 0
+        if not self.fetcher.realtime_entitled:
+            errors.append(self.fetcher.last_error.get("error_type") or "realtime_entitlement_missing")
         else:
             for code, quote in quotes.items():
-                if quote.source == "longbridge_batch":
-                    if quote.provider_snapshot_fresh:
-                        live_snapshot_count += 1
-                        if quote.stale_seconds is not None and quote.stale_seconds > HK_QUOTE_FRESHNESS_SECONDS:
-                            stale_price_at_receipt_count += 1
-                    records.append({
-                        "code": code, "name": quote.name or code,
-                        "price": quote.price, "change_pct": quote.change_pct,
-                        "volume": quote.volume, "amount": quote.amount,
-                        "provider_timestamp": quote.provider_timestamp,
-                    })
-        # The service owns membership and checks timestamps at receipt
-        # and again before committing the merged snapshot.
+                if quote.source != "longbridge_batch":
+                    continue
+                if (quote.provider_timestamp and quote.fetched_at and
+                        datetime.fromisoformat(quote.provider_timestamp) > datetime.fromisoformat(quote.fetched_at)):
+                    future_count += 1
+                    continue
+                if quote.provider_snapshot_fresh:
+                    live_snapshot_count += 1
+                    if quote.stale_seconds is not None and quote.stale_seconds > HK_QUOTE_FRESHNESS_SECONDS:
+                        price_at = datetime.fromisoformat(quote.provider_timestamp)
+                        received_at = price_at + timedelta(seconds=quote.stale_seconds)
+                        stale[code] = {"price_at": quote.provider_timestamp, "received_at": received_at.isoformat()}
+                records.append({
+                    "code": code, "name": quote.name or code,
+                    "price": quote.price, "change_pct": quote.change_pct,
+                    "volume": quote.volume, "amount": quote.amount,
+                    "provider_timestamp": quote.provider_timestamp,
+                })
         return {
             "is_connect_universe": True, "source": "longbridge.hk_membership_batch",
             "records": records, "provider_errors": errors,
-            "live_snapshot_count": live_snapshot_count,
-            "stale_price_at_receipt_count": stale_price_at_receipt_count,
+            "live_snapshot_count": live_snapshot_count, "future_at_receipt_count": future_count,
+            "stale_price_at_receipt_count": len(stale), "stale_at_receipt": stale,
         }
 
-    return load
+    def audit_stale_trades(self, diagnostics: Mapping[str, Any]) -> None:
+        """Compare a bounded tape sample with the recorded snapshot time after review."""
+        gap = diagnostics.get("hk_quote_gap_recovery") or {}
+        stale = (gap.get("independent") or {}).get("stale_at_receipt") or {}
+        missing = (diagnostics.get("hk_snapshot_coverage") or {}).get("missing_codes") or []
+        codes = sorted(stale.keys() & set(missing), key=lambda code: (
+            datetime.fromisoformat(stale[code]["received_at"]) - datetime.fromisoformat(stale[code]["price_at"]), code,
+        ))
+        if not codes:
+            return
+        # Sample the shortest, median and longest stale ages. Never feed tape evidence back into L1.
+        sample = list(dict.fromkeys((codes[0], codes[len(codes) // 2], codes[-1])))
+        audit = gap["trade_audit"] = {"eligible_count": len(codes), "sample_codes": sample, "observations": {}}
+        for code in sample:
+            try:
+                trades = _call_with_hard_timeout(
+                    lambda symbol=code: self.fetcher.recent_trades(symbol, 100),
+                    timeout_seconds=2, stage_name="hk_trade_audit", item_or_symbol=code, provider="longbridge.trades",
+                )
+                observation = _trade_window_observation(trades, datetime.fromisoformat(stale[code]["received_at"]))
+            except Exception as exc:
+                # A denied, throttled or hung read must not hold up the remaining scan.
+                audit["observations"][code] = {"status": "unavailable", "error_type": type(exc).__name__}
+                break
+            audit["observations"][code] = observation
+
+
+def _trade_window_observation(trades: Sequence[Any], received_at: datetime) -> Dict[str, Any]:
+    from scripts.intraday_session import parse_longbridge_timestamp
+
+    stamps = []
+    for trade in trades:
+        stamp = parse_longbridge_timestamp(trade.timestamp)
+        if stamp is None or not (trade.volume > 0 and trade.price > 0):
+            return {"status": "insufficient_history"}
+        stamps.append(stamp)
+    start = received_at - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS)
+    in_window = [stamp for stamp in stamps if start <= stamp <= received_at]
+    if in_window:
+        return {"status": "trade_in_window", "latest_in_window": max(in_window).isoformat()}
+    if not stamps:
+        return {"status": "insufficient_history"}
+    oldest, newest = min(stamps), max(stamps)
+    if oldest < start and newest > received_at:
+        status = "no_trade_reported_in_window"
+    elif newest < start:
+        status = "latest_print_predates_window"
+    else:
+        status = "insufficient_history"
+    return {"status": status, "oldest_returned": oldest.isoformat(), "newest_returned": newest.isoformat()}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1371,6 +1434,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         runtime_state_path=args.state_dir / "runtime.json",
     )
     from src.services.market_scan_research import ScanResearchCollector
+    scan_quotes = build_hk_independent_gap_loader() if args.slot != "close" else None
     service = MarketScanService(
         a_snapshot_loader=default_a_snapshot_loader,
         hk_connect_snapshot_loader=default_hk_connect_snapshot_loader,
@@ -1380,7 +1444,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hk_close_bulk_loader=load_hkex_daily_quotes if args.slot == "close" else None,
         hk_close_confirmation_loader=load_confirmed_hk_closes if args.slot == "close" else None,
         hk_gap_snapshot_loader=load_sina_hk_membership_snapshot,
-        hk_independent_gap_loader=build_hk_independent_gap_loader() if args.slot != "close" else None,
+        hk_independent_gap_loader=scan_quotes,
         hk_close_daily_loader=default_hk_close_daily_loader if args.slot == "close" else None,
         history_loader=default_history_loader,
         qwen_reviewer=build_litellm_reviewer("qwen"),
@@ -1449,6 +1513,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for market in config.enabled_markets
         ],
     }
+    if scan_quotes is not None:
+        try:
+            scan_quotes.audit_stale_trades(result["diagnostics"])
+        except Exception as exc:  # Optional evidence must never prevent archiving the scan.
+            result["diagnostics"].setdefault("hk_quote_gap_recovery", {})["trade_audit"] = {
+                "status": "unavailable", "error_type": type(exc).__name__,
+            }
     outcome = persist_result_and_notify(
         result,
         report_path=args.report,

@@ -50,6 +50,7 @@ from src.services.tencent_market_snapshot import HK_CLOSE_CONFIRMATION_SOURCE, H
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 HK_CLOSE_DAILY_SOURCE = "akshare.stock_hk_hist"
 HK_FINAL_QUOTE_REFRESH_SECONDS = 5.0
+HK_INDEPENDENT_GAP_SECONDS = 8.0
 HK_CLOSE_DAILY_BUDGET_SECONDS = 30.0
 HK_CLOSE_CONFIRMATION_BUDGET_SECONDS = 65.0
 HK_CLOSE_MEMBERSHIP_BUDGET_SECONDS = 35.0
@@ -607,6 +608,14 @@ def _fresh_hk_intraday_rows(frame: pd.DataFrame, observed_at: datetime) -> pd.Da
     numbers = frame[["price", "change_pct", "volume", "amount"]]
     usable = np.isfinite(numbers).all(axis=1) & numbers[["price", "volume", "amount"]].gt(0).all(axis=1)
     return frame.loc[stamps.between(oldest, local) & usable]
+
+
+def _hk_expiring_prices(frame: pd.DataFrame, observed_at: datetime, budget: float) -> Dict[str, datetime]:
+    cutoff = observed_at - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS - budget)
+    return {
+        code: stamp for code, value in zip(frame["code"], frame.get("provider_timestamp", ()))
+        if (stamp := _parse_datetime(value)) is not None and stamp <= cutoff
+    }
 
 
 def _hk_snapshot_coverage(
@@ -1921,19 +1930,26 @@ class MarketScanService:
                 "is_connect_universe", "hk_gap_snapshot_loader", coverage["covered_count"],
             )
             independent_loader = self.hk_independent_gap_loader
-            if independent_loader is not None and recovery.get("remaining_missing_count"):
-                after_targeted = _hk_snapshot_coverage(frame, membership_codes)
-                unresolved = after_targeted["missing_codes"]
-                frame, independent = self._recover_hk_snapshot_gaps(
-                    frame, unresolved, now, lambda: independent_loader(unresolved),
-                    "is_connect_universe", "hk_independent_gap_loader", after_targeted["covered_count"],
-                    timeout_seconds=8.0,
-                )
-                recovery["independent"] = independent
-                recovery["remaining_missing_count"] = independent["remaining_missing_count"]
-                if not recovery["recovered"]:
-                    recovery["source"] = ""
-                recovery["recovered"].update(independent["recovered"])
+            if independent_loader is not None:
+                budget = min(HK_INDEPENDENT_GAP_SECONDS, self.config.snapshot_provider_timeout_seconds)
+                refresh_budget = min(HK_FINAL_QUOTE_REFRESH_SECONDS, self.config.snapshot_provider_timeout_seconds)
+                expiring = _hk_expiring_prices(frame, self.clock(), budget + refresh_budget)
+                unresolved = _hk_snapshot_coverage(frame, membership_codes)["missing_codes"]
+                requested = sorted(set(unresolved) | expiring.keys())
+                if requested:
+                    frame, independent = self._recover_hk_snapshot_gaps(
+                        frame, requested, now, lambda: independent_loader(requested),
+                        "is_connect_universe", "hk_independent_gap_loader", len(membership_codes) - len(unresolved),
+                        timeout_seconds=budget, newer_than=expiring,
+                    )
+                    independent["expiring_requested_count"] = len(expiring)
+                    current = _fresh_hk_intraday_rows(frame, self.clock())
+                    independent["remaining_missing_count"] = len(membership_codes - set(current["code"]))
+                    recovery["independent"] = independent
+                    prior = recovery.setdefault("recovered", {})
+                    if not (prior.keys() - independent["recovered"].keys()):
+                        recovery["source"] = ""
+                    prior.update(independent["recovered"])
             frame, recovery = self._finalise_hk_membership_quotes(frame, membership_codes, now, recovery)
             independent = recovery.get("independent") or {}
             replaced_by_refresh = (recovery.get("refresh") or {}).get("recovered", {})
@@ -1971,11 +1987,7 @@ class MarketScanService:
         refreshed: Dict[str, Any] = {}
         if self.hk_membership_snapshot_loader is not None:
             budget = min(HK_FINAL_QUOTE_REFRESH_SECONDS, self.config.snapshot_provider_timeout_seconds)
-            expiring_at = checked_at - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS - budget)
-            expiring = {
-                code: stamp for code, value in zip(accepted["code"], accepted.get("provider_timestamp", ()))
-                if (stamp := _parse_datetime(value)) is not None and stamp <= expiring_at
-            }
+            expiring = _hk_expiring_prices(accepted, checked_at, budget)
             requested = sorted(set(missing) | expiring.keys())
         else:
             requested = []
@@ -2049,6 +2061,8 @@ class MarketScanService:
         if "live_snapshot_count" in metadata:
             recovery["live_snapshot_count"] = metadata["live_snapshot_count"]
             recovery["stale_price_at_receipt_count"] = metadata["stale_price_at_receipt_count"]
+            recovery["stale_at_receipt"] = metadata.get("stale_at_receipt", {})
+            recovery["future_at_receipt_count"] = metadata.get("future_at_receipt_count", 0)
         if metadata.get("route_stats"):
             recovery["provider_routes"] = metadata["route_stats"]
         recovery["missing_normalized_count"] = len(missing) - len(extra)

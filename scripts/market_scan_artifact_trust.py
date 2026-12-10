@@ -29,7 +29,7 @@ SCAN_SLOT_WINDOWS = {
     "close": (datetime_time(19, 5), datetime_time(21, 0)),
 }
 HK_COVERAGE_DEGRADED = "hk_connect_snapshot_incomplete"
-_SCAN_STEP = "执行分层选股（不连接券商）"
+_SCAN_STEP_NAMES = {"执行分层选股（仅模拟）", "执行分层选股（不连接券商）"}
 _UPLOAD_STEP = "上传固定名状态供其他模拟工作流恢复"
 _STRICT_STEP = "严格确认买入链路健康"
 
@@ -68,7 +68,7 @@ def scan_state_artifacts(
         conclusions = {step["name"]: step.get("conclusion") for step in steps}
         if (
             job.get("status") != "completed" or job.get("conclusion") != "failure"
-            or conclusions.get(_SCAN_STEP) != "success"
+            or [step.get("conclusion") for step in steps if step["name"] in _SCAN_STEP_NAMES] != ["success"]
             or conclusions.get(_UPLOAD_STEP) != "success"
             or [step["name"] for step in steps if step.get("conclusion") not in {"success", "skipped"}] != [_STRICT_STEP]
             or conclusions.get(_STRICT_STEP) != "failure"
