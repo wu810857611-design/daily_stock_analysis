@@ -1106,6 +1106,11 @@ class LongbridgeBatchQuoteFetcher:
         self.auth_failure_count = 0
         self.last_auth_blocked_new = False
 
+    def recent_trades(self, symbol: str, count: int) -> Sequence[Any]:
+        if not self.realtime_entitled or self._context is None:
+            raise RuntimeError("HK real-time quote context unavailable")
+        return self._context.trades(to_longbridge_symbol(symbol), count)
+
     def fetch(
         self, symbols: Sequence[str], *, now: Optional[datetime] = None
     ) -> Dict[str, RealtimeQuote]:

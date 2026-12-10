@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from scripts.market_scan_artifact_trust import (
     SHANGHAI_TZ,
@@ -238,8 +239,11 @@ class CoverageDegradedClient(FakeClient):
             ],
         )
         super().__init__(conclusion="failure", payload=payload)
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/02-market-scan.yml"
+        workflow_steps = yaml.safe_load(workflow.read_text())["jobs"]["scan"]["steps"]
         self.steps = [
-            {"name": "执行分层选股（不连接券商）", "conclusion": "success"},
+            {"name": next(step["name"] for step in workflow_steps if step.get("id") == "market_scan"),
+             "conclusion": "success"},
             {"name": "上传固定名状态供其他模拟工作流恢复", "conclusion": "success"},
             {"name": "严格确认买入链路健康", "conclusion": "failure"},
         ]
@@ -263,12 +267,19 @@ class CoverageDegradedClient(FakeClient):
 
 
 @pytest.mark.parametrize("defect", [
-    None, "hk_buy", "market_mismatch", "review_incomplete", "other_failure",
+    None, "legacy_step", "duplicate_scan", "unknown_scan", "hk_buy", "market_mismatch", "review_incomplete", "other_failure",
     "failed_archive_step", "previous_attempt_artifact", "inconsistent_coverage", "other_trigger",
 ])
 def test_coverage_degraded_scan_requires_proven_artifact_and_market_isolation(tmp_path, defect):
     client = CoverageDegradedClient()
-    if defect == "hk_buy":
+    valid = defect in (None, "legacy_step")
+    if defect == "legacy_step":
+        client.steps[0]["name"] = "执行分层选股（不连接券商）"
+    elif defect == "duplicate_scan":
+        client.steps.append(dict(client.steps[0]))
+    elif defect == "unknown_scan":
+        client.steps[0]["name"] = "unrecognised scan step"
+    elif defect == "hk_buy":
         client.payload["candidates"][1].update(action="conditional_buy", eligible_for_intraday_review=True)
     elif defect == "market_mismatch":
         client.payload["candidates"][1]["market"] = "A"
@@ -292,7 +303,7 @@ def test_coverage_degraded_scan_requires_proven_artifact_and_market_isolation(tm
         session_gate=lambda _: {"should_run": True}, sync_latest_path=target,
         sync_timeout_seconds=0, observe_only=True,
     )
-    if defect is None:
+    if valid:
         assert sync["status"] == "already_degraded"
         assert sync["sync"]["status"] == "synced_degraded"
         assert classify_watchdog(sync, exit_code=0) == ("degraded", "hk_connect_snapshot_incomplete", True)
@@ -309,8 +320,8 @@ def test_coverage_degraded_scan_requires_proven_artifact_and_market_isolation(tm
         client=client, workflow="02-market-scan.yml", ref="main", session="afternoon",
         observed_at=datetime(2026, 9, 29, 12, 50, tzinfo=SHANGHAI_TZ), target_path=target,
     )
-    assert restored["trusted"] is (defect is None)
-    if defect is None:
+    assert restored["trusted"] is valid
+    if valid:
         assert restored["reason"] == "completed_degraded_artifact_validated"
         assert restored["operational_status"] == "degraded"
         assert json.loads(target.read_text()) == client.payload
