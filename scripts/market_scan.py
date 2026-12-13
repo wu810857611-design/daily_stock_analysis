@@ -1326,23 +1326,24 @@ class ScanLongbridgeQuotes:
         records = []
         errors = []
         stale = {}
-        live_snapshot_count = future_count = 0
+        live_received_at = {}
+        future_count = 0
         if not self.fetcher.realtime_entitled:
             errors.append(self.fetcher.last_error.get("error_type") or "realtime_entitlement_missing")
         else:
             for code, quote in quotes.items():
-                if quote.source != "longbridge_batch":
+                if quote.source != "longbridge_batch" or not quote.provider_timestamp or not quote.fetched_at:
                     continue
-                if (quote.provider_timestamp and quote.fetched_at and
-                        datetime.fromisoformat(quote.provider_timestamp) > datetime.fromisoformat(quote.fetched_at)):
+                price_at = datetime.fromisoformat(quote.provider_timestamp)
+                received_at = datetime.fromisoformat(quote.fetched_at)
+                if price_at > received_at:
                     future_count += 1
                     continue
-                if quote.provider_snapshot_fresh:
-                    live_snapshot_count += 1
-                    if quote.stale_seconds is not None and quote.stale_seconds > HK_QUOTE_FRESHNESS_SECONDS:
-                        price_at = datetime.fromisoformat(quote.provider_timestamp)
-                        received_at = price_at + timedelta(seconds=quote.stale_seconds)
-                        stale[code] = {"price_at": quote.provider_timestamp, "received_at": received_at.isoformat()}
+                if not quote.provider_snapshot_fresh or price_at.date() != received_at.date():
+                    continue
+                live_received_at[code] = quote.fetched_at
+                if (received_at - price_at).total_seconds() > HK_QUOTE_FRESHNESS_SECONDS:
+                    stale[code] = {"price_at": quote.provider_timestamp, "received_at": quote.fetched_at}
                 records.append({
                     "code": code, "name": quote.name or code,
                     "price": quote.price, "change_pct": quote.change_pct,
@@ -1352,20 +1353,23 @@ class ScanLongbridgeQuotes:
         return {
             "is_connect_universe": True, "source": "longbridge.hk_membership_batch",
             "records": records, "provider_errors": errors,
-            "live_snapshot_count": live_snapshot_count, "future_at_receipt_count": future_count,
+            "live_snapshot_count": len(live_received_at), "live_received_at": live_received_at,
+            "future_at_receipt_count": future_count,
             "stale_price_at_receipt_count": len(stale), "stale_at_receipt": stale,
         }
 
-    def audit_stale_trades(self, diagnostics: Mapping[str, Any]) -> None:
-        """Compare a bounded tape sample with the recorded snapshot time after review."""
+    def audit_stale_trades(self, diagnostics: Mapping[str, Any]) -> bool:
+        """Return whether any sampled stale price conflicts with a reported trade."""
         gap = diagnostics.get("hk_quote_gap_recovery") or {}
-        stale = (gap.get("independent") or {}).get("stale_at_receipt") or {}
+        independent = gap.get("independent") or {}
+        stale = independent.get("stale_at_receipt") or {}
         missing = (diagnostics.get("hk_snapshot_coverage") or {}).get("missing_codes") or []
-        codes = sorted(stale.keys() & set(missing), key=lambda code: (
+        eligible = stale.keys() & set(missing) & set(independent.get("validated_stale_codes", stale))
+        codes = sorted(eligible, key=lambda code: (
             datetime.fromisoformat(stale[code]["received_at"]) - datetime.fromisoformat(stale[code]["price_at"]), code,
         ))
         if not codes:
-            return
+            return False
         # Sample the shortest, median and longest stale ages. Never feed tape evidence back into L1.
         sample = list(dict.fromkeys((codes[0], codes[len(codes) // 2], codes[-1])))
         audit = gap["trade_audit"] = {"eligible_count": len(codes), "sample_codes": sample, "observations": {}}
@@ -1381,6 +1385,7 @@ class ScanLongbridgeQuotes:
                 audit["observations"][code] = {"status": "unavailable", "error_type": type(exc).__name__}
                 break
             audit["observations"][code] = observation
+        return any(item["status"] == "trade_in_window" for item in audit["observations"].values())
 
 
 def _trade_window_observation(trades: Sequence[Any], received_at: datetime) -> Dict[str, Any]:
@@ -1515,7 +1520,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     if scan_quotes is not None:
         try:
-            scan_quotes.audit_stale_trades(result["diagnostics"])
+            if scan_quotes.audit_stale_trades(result["diagnostics"]):
+                result["operational_warnings"].append("hk_stale_price_with_recent_trades")
         except Exception as exc:  # Optional evidence must never prevent archiving the scan.
             result["diagnostics"].setdefault("hk_quote_gap_recovery", {})["trade_audit"] = {
                 "status": "unavailable", "error_type": type(exc).__name__,

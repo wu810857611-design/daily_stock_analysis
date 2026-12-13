@@ -1388,6 +1388,49 @@ class TencentBatchTests(unittest.TestCase):
                 self.assertEqual(diag["hk_tradeable_covered"], 1)
                 self.assertFalse(diag["hk_degraded"])
 
+    def test_hk_price_guard_never_relaxes_the_90_second_limit(self):
+        now = datetime(2026, 12, 11, 10, 30, tzinfo=TZ)
+        symbol = "HK00700"
+        for age, live, usable in [(90, True, True), (90.000001, True, False), (-0.1, False, False),
+                                  (86400, False, False)]:
+            with self.subTest(age=age):
+                quotes = parse_longbridge_batch([{
+                    "symbol": "700.HK", "last_done": 500, "timestamp": now - timedelta(seconds=age),
+                }], [symbol], fetched_at=now, realtime_entitled=True, freshness_seconds=300)
+                self.assertEqual(quotes[symbol].provider_snapshot_fresh, live)
+                self.assertEqual(quotes[symbol].is_stale, not usable)
+        for age in (91, -1):
+            timestamp = (now - timedelta(seconds=age)).strftime("%Y%m%d%H%M%S")
+            parsed = parse_tencent_batch(tencent_record("r_hk00700", "腾讯", 500, 499, timestamp),
+                                         [symbol], fetched_at=now, freshness_seconds=300)
+            self.assertTrue(parsed[symbol].is_stale)
+
+    def test_hk_decision_rechecks_age_after_depth_even_when_provider_is_live(self):
+        now = datetime(2026, 12, 11, 10, 30, tzinfo=TZ)
+        elapsed = [0.0]
+
+        def slow_depth(*args, **kwargs):
+            elapsed[0] += 2.0
+            return {}
+
+        provider_quote = RealtimeQuote(
+            symbol="HK02522", price=4.82, fetched_at=now.isoformat(),
+            provider_timestamp=(now - timedelta(seconds=89)).isoformat(),
+            provider_snapshot_fresh=True, is_stale=False, source="longbridge_batch",
+        )
+        state = intraday_session_module._empty_state(now)
+        with patch.object(intraday_session_module, "time", SimpleNamespace(monotonic=lambda: elapsed[0])):
+            cycle = run_cycle(
+                symbols=["HK02522"], state=state, levels={"HK02522": ReferenceLevels(stop_loss=5.0)},
+                fetcher=FakeFetcher([{"HK02522": provider_quote}]), now=now,
+                level2_adapter=SimpleNamespace(assess=slow_depth), shadow_freshness_seconds=300,
+                notification_sender=lambda **_: True,
+            )
+        self.assertEqual(cycle.coverage, 1.0)
+        self.assertTrue(cycle.quotes[0].is_stale)
+        self.assertEqual(cycle.quotes[0].stale_seconds, 91)
+        self.assertEqual(state["event_ledger"], [])
+
     def test_hk_takeover_checks_trade_age_after_both_provider_requests(self):
         now = datetime(2026, 11, 10, 10, 0, tzinfo=TZ)
         symbol = "HK02522"
@@ -1612,7 +1655,8 @@ class TencentBatchTests(unittest.TestCase):
         fetcher = TencentBatchQuoteFetcher(
             opener=lambda *args, **kwargs: FakeResponse(payload), retry_backoff_seconds=0,
         )
-        quotes = fetcher.fetch(["HK01347", "HK00981", "300408"], now=now)
+        with patch.object(intraday_session_module, "time", SimpleNamespace(monotonic=lambda: 0.0)):
+            quotes = fetcher.fetch(["HK01347", "HK00981", "300408"], now=now)
         self.assertTrue(all(quote.is_stale for quote in quotes.values()))
         self.assertEqual(fetcher.last_diagnostics["fallback_covered"], 0)
         self.assertEqual(fetcher.last_diagnostics["route_rejections"], {

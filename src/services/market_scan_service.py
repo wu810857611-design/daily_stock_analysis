@@ -610,6 +610,31 @@ def _fresh_hk_intraday_rows(frame: pd.DataFrame, observed_at: datetime) -> pd.Da
     return frame.loc[stamps.between(oldest, local) & usable]
 
 
+def _hk_intraday_availability(
+    coverage: Mapping[str, Any], recovery: Mapping[str, Any], *, started: datetime, finished: datetime,
+) -> Dict[str, Any]:
+    """Account for this pull independently of the prices allowed into L1."""
+    missing = set(coverage["missing_codes"])
+    independent = recovery.get("independent") or {}
+    stale, expired = set(), set()
+    # Never carry evidence from an old pull through a stalled collection or a date change.
+    if (started.astimezone(SHANGHAI_TZ).date() == finished.astimezone(SHANGHAI_TZ).date()
+            and 0 <= (finished - started).total_seconds() <= HK_QUOTE_FRESHNESS_SECONDS):
+        # A realtime entitlement alone cannot rule out a uniformly delayed feed.
+        recent = set(independent.get("fresh_at_receipt", {}))
+        if recent:
+            stale = missing.intersection(independent.get("validated_stale_codes", ()))
+        # Each of these passed the price gate earlier in this same pull.
+        expired = missing.intersection(recent.union(recovery.get("expired_before_finalisation", ()))) - stale
+    unverified = missing - stale - expired
+    return {
+        "response_count": coverage["expected_count"] - len(unverified),
+        "stale_at_receipt_codes": sorted(stale),
+        "expired_during_collection_codes": sorted(expired),
+        "unverified_codes": sorted(unverified),
+    }
+
+
 def _hk_expiring_prices(frame: pd.DataFrame, observed_at: datetime, budget: float) -> Dict[str, datetime]:
     cutoff = observed_at - timedelta(seconds=HK_QUOTE_FRESHNESS_SECONDS - budget)
     return {
@@ -1757,6 +1782,8 @@ class MarketScanService:
                     hk_coverage = _hk_snapshot_coverage(
                         hk_frame, membership_codes, hk_daily_recovery.get("hkex_suspended_codes", ()),
                     )
+                if now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10) and "intraday_availability" in hk_metadata:
+                    hk_coverage["intraday"] = hk_metadata["intraday_availability"]
                 excluded = hk_coverage["missing_codes"] + hk_coverage["suspended_codes"]
                 hk_frame = hk_frame[~hk_frame["code"].isin(excluded)]
                 hk_safe_halt = hk_frame.empty
@@ -1937,10 +1964,18 @@ class MarketScanService:
                 unresolved = _hk_snapshot_coverage(frame, membership_codes)["missing_codes"]
                 requested = sorted(set(unresolved) | expiring.keys())
                 if requested:
+                    # Include one recently priced member to check the independent feed.
+                    # It is never merged or counted as a recovered gap.
+                    control = None
+                    if unresolved and not frame.empty:
+                        active = frame.loc[~frame["code"].isin(requested)]
+                        if not active.empty:
+                            control = active.loc[active["provider_timestamp"].map(_parse_datetime).idxmax(), "code"]
+                    symbols = requested + ([control] if control else [])
                     frame, independent = self._recover_hk_snapshot_gaps(
-                        frame, requested, now, lambda: independent_loader(requested),
+                        frame, requested, now, lambda: independent_loader(symbols),
                         "is_connect_universe", "hk_independent_gap_loader", len(membership_codes) - len(unresolved),
-                        timeout_seconds=budget, newer_than=expiring,
+                        timeout_seconds=budget, newer_than=expiring, control=control,
                     )
                     independent["expiring_requested_count"] = len(expiring)
                     current = _fresh_hk_intraday_rows(frame, self.clock())
@@ -2026,6 +2061,7 @@ class MarketScanService:
         loader: Optional[SnapshotLoader], proof_flag: str, provider: str, covered_count: int,
         *, timeout_seconds: Optional[float] = None,
         newer_than: Optional[Mapping[str, datetime]] = None,
+        control: Optional[str] = None,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         if not missing or loader is None:
             return frame, {}
@@ -2036,6 +2072,10 @@ class MarketScanService:
             "recovered": {},
             "remaining_missing_count": len(missing),
         }
+        if control:
+            recovery["control_code"] = control
+            recovery["requested_count"] += 1
+        requested_at = self.clock()
         try:
             raw = self._timed_call(
                 loader,
@@ -2054,7 +2094,7 @@ class MarketScanService:
             return frame, recovery
 
         extra = _normalise_snapshot(rows, market=MARKET_HK, now=now)
-        extra = extra[extra["code"].isin(missing)].copy()
+        extra = extra[extra["code"].isin(missing) | (extra["code"] == control)].copy()
         recovery["source"] = metadata.get("source") or "hk_full_market_provider"
         recovery["provider_errors"] = list(metadata.get("provider_errors") or [])
         recovery["provider_rejection_counts"] = metadata.get("rejection_counts", {})
@@ -2065,7 +2105,7 @@ class MarketScanService:
             recovery["future_at_receipt_count"] = metadata.get("future_at_receipt_count", 0)
         if metadata.get("route_stats"):
             recovery["provider_routes"] = metadata["route_stats"]
-        recovery["missing_normalized_count"] = len(missing) - len(extra)
+        recovery["missing_normalized_count"] = recovery["requested_count"] - len(extra)
         if extra.empty or "provider_timestamp" not in extra:
             recovery["invalid_timestamp_count"] = len(extra)
             return frame, recovery
@@ -2084,11 +2124,26 @@ class MarketScanService:
         fresh = ages.between(lower_age, HK_QUOTE_FRESHNESS_SECONDS)
         numbers = extra[["price", "change_pct", "volume", "amount"]]
         usable = np.isfinite(numbers).all(axis=1) & numbers[["price", "volume", "amount"]].gt(0).all(axis=1)
+        if provider == "hk_independent_gap_loader" and "live_received_at" in metadata:
+            # Match authenticated, per-symbol receipts to the current request and usable rows.
+            receipts = pd.to_datetime(extra["code"].map(metadata["live_received_at"]).map(_parse_datetime), utc=True)
+            stamps = pd.to_datetime(provider_times, utc=True)
+            verified = receipts.between(requested_at, selected_at) & stamps.le(receipts) & ages.notna()
+            fresh &= verified
+            recovery["invalid_receipt_codes"] = sorted(extra.loc[~verified, "code"])
+            recovery["invalid_value_codes"] = sorted(extra.loc[~usable, "code"])
+            valid = verified & usable
+            within_window = (receipts - stamps).dt.total_seconds().le(HK_QUOTE_FRESHNESS_SECONDS)
+            recovery["fresh_at_receipt"] = {
+                code: {"price_at": stamp, "received_at": metadata["live_received_at"][code]}
+                for code, stamp in extra.loc[valid & within_window, ["code", "provider_timestamp"]].values
+            }
+            recovery["validated_stale_codes"] = sorted(extra.loc[valid & ~within_window, "code"])
         recovery["invalid_timestamp_count"] = int(ages.isna().sum())
         recovery["future_timestamp_count"] = int(ages.lt(lower_age).sum())
         recovery["stale_timestamp_count"] = int(ages.gt(HK_QUOTE_FRESHNESS_SECONDS).sum())
         recovery["invalid_quote_values_count"] = int((fresh & ~usable).sum())
-        extra = extra.loc[fresh & usable].assign(is_connect=True)
+        extra = extra.loc[fresh & usable & (extra["code"] != control)].assign(is_connect=True)
         if newer_than and not extra.empty:
             existing = pd.to_datetime(extra["code"].map(newer_than), utc=True)
             incoming = pd.to_datetime(extra["provider_timestamp"].map(_parse_datetime), utc=True)
@@ -2206,7 +2261,11 @@ class MarketScanService:
                         )
                     frame = _normalise_snapshot(frame_raw, market=MARKET_HK, now=now)
                     frame = frame[frame["code"].isin(membership_codes)].copy()
-                    frame = _hk_rows_for_session(frame, self.clock(), metadata["fetched_at"])
+                    first_check = self.clock()
+                    if intraday_targeted:
+                        frame = _fresh_hk_intraday_rows(frame, first_check)
+                    else:
+                        frame = _hk_rows_for_session(frame, first_check, metadata["fetched_at"])
                     if frame.empty and not intraday_targeted:
                         raise MarketScanError(
                             "HK membership quote fallback returned no fresh constituents"
@@ -2222,7 +2281,12 @@ class MarketScanService:
                         frame, membership_codes, now
                     )
                     if intraday_targeted:
-                        metadata["fetched_at"] = _iso_datetime(self.clock())
+                        finished = self.clock()
+                        metadata["intraday_availability"] = _hk_intraday_availability(
+                            _hk_snapshot_coverage(frame, membership_codes), gap_recovery,
+                            started=first_check, finished=finished,
+                        )
+                        metadata["fetched_at"] = _iso_datetime(finished)
                         metadata["as_of"] = (max(frame["provider_timestamp"].map(_parse_datetime)).isoformat()
                                              if not frame.empty else "")
                     if gap_recovery.get("full_market_fallback", {}).get("recovered"):
@@ -2998,8 +3062,9 @@ class MarketScanService:
         conditional_consensus_count = 0
         actionable_count = 0
         actionable_by_market = {MARKET_A: 0, MARKET_HK: 0}
+        hk_coverage = l1.diagnostics["hk_snapshot_coverage"]
         hk_coverage_incomplete = bool(
-            l1.diagnostics["hk_snapshot_coverage"].get("missing_codes")
+            hk_coverage.get("intraday", {}).get("unverified_codes", hk_coverage.get("missing_codes"))
         ) and not l1.hk_safe_halt
         market_snapshot_complete = {
             MARKET_A: not l1.a_safe_halt,
@@ -3908,14 +3973,33 @@ def render_market_scan_markdown(result: Mapping[str, Any]) -> str:
         )
         coverage = diagnostics.get("hk_snapshot_coverage") or {}
         coverage_summary = ""
-        if not is_a_share and "expected_count" in coverage:
+        intraday = coverage.get("intraday") if not is_a_share else None
+        if not is_a_share and not intraday and "expected_count" in coverage:
             coverage_summary = (
                 f"；覆盖={coverage['covered_count']}/{coverage['expected_count']}"
                 f"；缺失={len(coverage['missing_codes'])}只（代码见JSON归档）"
             )
             if coverage.get("suspended_codes"):
                 coverage_summary += f"；成分共{coverage['universe_count']}只，港交所确认停牌{len(coverage['suspended_codes'])}只"
-        if not strict and market_status != "degraded":
+        if intraday:
+            expected = coverage["expected_count"]
+            coverage_summary = (
+                f"；已核验行情响应={intraday['response_count']}/{expected}"
+                f"；90秒内有效报价={coverage['covered_count']}/{expected}"
+                f"；收到时最新价已超90秒={len(intraday['stale_at_receipt_codes'])}只"
+                f"；汇总时过期={len(intraday['expired_during_collection_codes'])}只"
+                f"；行情未核实={len(intraday['unverified_codes'])}只"
+            )
+            audit = (diagnostics.get("hk_quote_gap_recovery") or {}).get("trade_audit") or {}
+            observations = list((audit.get("observations") or {}).values())
+            if observations:
+                trades = sum(item.get("status") == "trade_in_window" for item in observations)
+                quiet = sum(item.get("status") == "no_trade_reported_in_window" for item in observations)
+                coverage_summary += (
+                    f"；逐笔抽查{len(observations)}只，原窗口内未报成交{quiet}只、"
+                    f"报有成交{trades}只、证据不足{len(observations) - trades - quiet}只"
+                )
+        if not strict and market_status != "degraded" and not (intraday and market_status == "healthy"):
             return f"不可用（该市场已安全阻断）{coverage_summary}"
         source = diagnostics.get(
             "a_snapshot_source" if is_a_share else "hk_snapshot_source"
