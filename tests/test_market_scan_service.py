@@ -1051,6 +1051,9 @@ def test_hk_merge_refreshes_only_expired_members_and_never_admits_stale_quotes(t
     assert diag["hk_snapshot_coverage"]["missing_codes"] == ([] if recover else ["HK00700"])
     recovery = diag["hk_quote_gap_recovery"]
     assert recovery["expired_before_finalisation"] == ["HK00700"]
+    availability = diag["hk_snapshot_coverage"]["intraday"]
+    assert availability["expired_during_collection_codes"] == ([] if recover else ["HK00700"])
+    assert availability["response_count"] == 2 and not availability["unverified_codes"]
     assert set(recovery["recovered"]) == ({"HK00700", "HK00981"} if recover else {"HK00981"})
     assert recovery["refresh"]["stale_timestamp_count"] == int(not recover)
     if not recover:
@@ -1219,7 +1222,7 @@ def test_hk_independent_gap_requires_entitlement_timestamp_and_turnover(
     service.hk_independent_gap_loader = market_scan.build_hk_independent_gap_loader()
     service.hk_all_snapshot_loader = lambda: pytest.fail("partial fresh coverage must skip all-HK pagination")
     diag = service.run_l1().diagnostics
-    assert requests == [["981.HK"]]
+    assert requests == [["981.HK", "700.HK"]]
     assert diag["hk_snapshot_coverage"]["missing_codes"] == ([] if expected else ["HK00981"])
     assert diag["hk_snapshot_source"] == ("tencent+longbridge.hk_membership_batch" if expected else "tencent")
     independent = diag["hk_quote_gap_recovery"]["independent"]
@@ -1272,6 +1275,113 @@ def test_independent_refresh_keeps_expiring_member_only_with_newer_valid_trade(
     assert prices.get("HK00700") == expected_price
 
 
+@pytest.mark.parametrize("age,control_age,amount,entitled,received_offset,expected", [
+    (90, 5, 2000, True, 0, "fresh"),
+    (90.000001, 5, 2000, True, 0, "old_price"),
+    (900, 5, 2000, True, 0, "old_price"),
+    (900, 900, 2000, True, 0, "unverified"),
+    (900, 5, None, True, 0, "unverified"),
+    (900, 5, 0, True, 0, "unverified"),
+    (900, 5, 2000, False, 0, "unverified"),
+    (900, 5, 2000, True, -1, "unverified"),
+    (900, 5, 2000, True, 1, "unverified"),
+    (86400, 5, 2000, True, 0, "unverified"),
+    (-0.1, 5, 2000, True, 0, "unverified"),
+])
+def test_hk_scan_separates_live_response_from_price_eligibility(
+    tmp_path, age, control_age, amount, entitled, received_offset, expected,
+):
+    def tencent(codes):
+        row = {"code": "HK00700", "price": 100, "change_pct": 1, "volume": 1000, "amount": 100000,
+               "provider_timestamp": (NOW - timedelta(seconds=5)).isoformat()}
+        return {"is_connect_universe": True, "source": "tencent", "records": [row] if "HK00700" in codes else []}
+
+    def batch(symbols):
+        assert symbols == ["HK00981", "HK00700"]
+        # An independently returned control price must not overwrite the research snapshot.
+        records = [
+            {"symbol": "700.HK", "last_done": 110, "prev_close": 109, "volume": 100, "turnover": 11000,
+             "timestamp": NOW - timedelta(seconds=control_age)},
+            {"symbol": "981.HK", "last_done": 100, "prev_close": 98, "volume": 20, "turnover": amount,
+             "timestamp": NOW - timedelta(seconds=age)},
+        ]
+        return intraday_session.parse_longbridge_batch(
+            records, symbols, fetched_at=NOW + timedelta(seconds=received_offset), realtime_entitled=entitled,
+        )
+
+    qwen, deepseek = ReviewRecorder(), ReviewRecorder()
+    service = _service(tmp_path, qwen=qwen, deepseek=deepseek, hk_membership_loader=tencent,
+                       config_overrides={"min_net_rr": 0.1, "top_hk_history": 2, "final_top_n": 4})
+    service.hk_gap_snapshot_loader = lambda _: {"is_connect_universe": True, "records": []}
+    service.hk_independent_gap_loader = market_scan.ScanLongbridgeQuotes(
+        SimpleNamespace(fetch=batch, realtime_entitled=entitled, last_error={})
+    )
+    result = service.run()
+    diag = result["diagnostics"]
+    coverage = diag["hk_snapshot_coverage"]
+    gap = diag["hk_quote_gap_recovery"]["independent"]
+    assert gap["control_code"] == "HK00700" and gap["requested_count"] == 2 and "error" not in gap
+    assert coverage["covered_count"] == (2 if expected == "fresh" else 1)
+    assert coverage["missing_codes"] == ([] if expected == "fresh" else ["HK00981"])
+    assert coverage["intraday"] == {
+        "response_count": 1 if expected == "unverified" else 2,
+        "stale_at_receipt_codes": ["HK00981"] if expected == "old_price" else [],
+        "expired_during_collection_codes": [],
+        "unverified_codes": ["HK00981"] if expected == "unverified" else [],
+    }
+    assert diag["hk_connect_strict"] is (expected == "fresh")
+    prices = {row["code"]: row["price"] for row in json.loads(service.config.hk_cache_path.read_text())["records"]}
+    assert prices["HK00700"] == 100
+    assert ("HK00981" in prices) is (expected == "fresh")
+    hk = {c["code"]: c for c in result["candidates"] if c["market"] == MARKET_HK}
+    assert ("HK00981" in hk) is (expected == "fresh")
+    assert result["market_operational_status"][MARKET_A] == "healthy"
+    assert result["market_operational_status"][MARKET_HK] == ("degraded" if expected == "unverified" else "healthy")
+    assert hk["HK00700"]["eligible_for_intraday_review"] is (expected != "unverified")
+    assert ("hk_connect_snapshot_incomplete" in result["operational_failures"]) is (expected == "unverified")
+    if expected == "old_price":
+        assert result["operational_status"] == "healthy"
+        report = render_market_scan_markdown(result)
+        assert "已核验行情响应=2/2" in report and "90秒内有效报价=1/2" in report
+        assert "该市场已安全阻断" not in report and "无成交" not in report
+        artifact = tmp_path / "latest.json"
+        artifact.write_text(json.dumps(result), encoding="utf-8")
+        candidates = [item for item in load_candidate_plans(artifact, now=NOW) if item["market"] == MARKET_HK]
+        assert [item["code"] for item in candidates] == ["HK00700"]
+        # Even this eligible name needs a current price at the point of review.
+        for age, expected_events in [(90.000001, 0), (90, 1)]:
+            quote = RealtimeQuote(symbol="HK00700", price=candidates[0]["plan"]["entry_mid"],
+                                  provider_timestamp=NOW.isoformat(), fetched_at=NOW.isoformat(),
+                                  is_stale=False, provider_snapshot_fresh=True)
+            assert enqueue_adaptive_plan_reviews(
+                load_state_v2(tmp_path / "no-state.json", now=NOW), now=NOW + timedelta(seconds=age),
+                quotes=[quote], candidates=candidates,
+            ) == expected_events
+        # Snapshot rows may outlive a provider outage, but live receipts may not.
+        def unavailable(*args):
+            raise TimeoutError("no connection")
+
+        service.hk_membership_snapshot_loader = unavailable
+        cached = service.run()
+        assert "intraday" not in cached["diagnostics"]["hk_snapshot_coverage"]
+        assert cached["market_operational_status"][MARKET_HK] == "degraded"
+
+
+def test_hk_intraday_response_cannot_reuse_stale_or_aggregate_evidence():
+    coverage = {"expected_count": 5, "missing_codes": ["HK00001", "HK00002", "HK00003", "HK00004"]}
+    recovery = {"expired_before_finalisation": ["HK00001", "HK00002"],
+                "independent": {"live_snapshot_count": 5, "stale_at_receipt": {"HK00004": {}},
+                                "validated_stale_codes": ["HK00001"], "fresh_at_receipt": {"HK00003": {}}}}
+    split = market_scan_service_module._hk_intraday_availability
+    assert split(coverage, recovery, started=NOW, finished=NOW + timedelta(seconds=8)) == {
+        "response_count": 4, "stale_at_receipt_codes": ["HK00001"],
+        "expired_during_collection_codes": ["HK00002", "HK00003"], "unverified_codes": ["HK00004"],
+    }
+    for delay in (91, -1):
+        late = split(coverage, recovery, started=NOW, finished=NOW + timedelta(seconds=delay))
+        assert late["response_count"] == 1 and late["unverified_codes"] == coverage["missing_codes"]
+
+
 def test_longbridge_rejects_future_at_receipt_even_if_merge_would_accept_it():
     quotes = intraday_session.parse_longbridge_batch(
         [SimpleNamespace(symbol="981.HK", last_done=20, prev_close=19, volume=100, turnover=2000,
@@ -1298,7 +1408,7 @@ def test_longbridge_trade_audit_uses_original_receipt_and_final_missing_codes():
     }
     gap = {"independent": {"stale_at_receipt": receipts}}
     diag = {"hk_quote_gap_recovery": gap, "hk_snapshot_coverage": {"missing_codes": list(receipts)[:-1]}}
-    market_scan.ScanLongbridgeQuotes(SimpleNamespace(recent_trades=trades)).audit_stale_trades(diag)
+    assert market_scan.ScanLongbridgeQuotes(SimpleNamespace(recent_trades=trades)).audit_stale_trades(diag)
     audit = gap["trade_audit"]
     assert audit["eligible_count"] == 5
     assert requested == [("HK00001", 100), ("HK00003", 100), ("HK00005", 100)]
@@ -1326,7 +1436,7 @@ def test_trade_audit_error_preserves_failed_coverage_and_stops_requests():
              for s in ("HK00700", "HK00981")}
     gap = {"independent": {"stale_at_receipt": stale}}
     diag = {"hk_quote_gap_recovery": gap, "hk_snapshot_coverage": {"missing_codes": list(stale)}}
-    market_scan.ScanLongbridgeQuotes(SimpleNamespace(recent_trades=denied)).audit_stale_trades(diag)
+    assert not market_scan.ScanLongbridgeQuotes(SimpleNamespace(recent_trades=denied)).audit_stale_trades(diag)
     assert gap["trade_audit"]["observations"] == {"HK00700": {"status": "unavailable", "error_type": "PermissionError"}}
 
 

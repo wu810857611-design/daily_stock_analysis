@@ -35,7 +35,8 @@ def providers(tencent_rows):
 
 
 @pytest.mark.parametrize("case", ["missing", "error", "stale", "healthy"])
-def test_tdx_repairs_only_unusable_tencent_and_preserves_hk(case):
+def test_tdx_repairs_only_unusable_tencent_and_preserves_hk(case, monkeypatch):
+    monkeypatch.setattr("scripts.intraday_session.time", SimpleNamespace(monotonic=lambda: 0.0))
     stamp = NOW - timedelta(seconds=91 if case == "stale" else 2)
     baseline = RealtimeQuote(SYMBOL, price=425, provider_timestamp=stamp.isoformat(), is_stale=False)
     tencent, longbridge, hk_quote = providers({} if case == "missing" else {SYMBOL: baseline})
@@ -180,6 +181,27 @@ def test_hong_kong_requires_both_current_and_undelayed_provider_quote(delay, mar
     assert fetcher.last_diagnostics["longbridge_fetch_error"] == "TimeoutError"
     assert fetcher.last_diagnostics["tdx_fallback"]["status"] == expected
     assert rows[HK].is_stale is (expected != "recovered")
+
+
+def test_hk_price_expires_while_another_symbol_waits_for_tdx(monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr("scripts.intraday_session.time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    tencent, longbridge, _ = providers({})
+    longbridge.fetch.return_value = {HK: RealtimeQuote(
+        HK, price=501, provider_timestamp=(NOW - timedelta(seconds=89)).isoformat(),
+        source="longbridge_batch", provider_snapshot_fresh=True, is_stale=False,
+    )}
+
+    def slow_tdx(_symbols):
+        elapsed[0] += 2
+        return {TDX_KEY: OBSERVED_ROW}
+
+    fetcher = DecisionQuoteFetcher(tencent_fetcher=tencent, longbridge_fetcher=longbridge,
+                                   tdx_loader=slow_tdx, tdx_exchanges=("SZ",))
+    rows = fetcher.fetch([HK, SYMBOL], now=NOW)
+    assert rows[HK].is_stale and rows[HK].provider_snapshot_fresh
+    assert fetcher.last_diagnostics["hk_tradeable_covered"] == 0
+    assert not rows[SYMBOL].is_stale
 
 
 def test_hk_tencent_fallback_stays_ahead_of_tdx():

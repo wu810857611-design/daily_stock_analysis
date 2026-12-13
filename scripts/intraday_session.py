@@ -479,6 +479,26 @@ def parse_tencent_timestamp(raw: Any) -> Optional[datetime]:
         return None
 
 
+def _hk_price_in_window(timestamp: datetime, observed: datetime, limit: float) -> bool:
+    local = observed.astimezone(SHANGHAI_TZ)
+    return (timestamp.date() == local.date()
+            and 0 <= (local - timestamp).total_seconds() <= min(DEFAULT_FRESHNESS_SECONDS, limit))
+
+
+def _guard_hk_trade(quote: RealtimeQuote, observed: datetime, limit: float) -> RealtimeQuote:
+    """Recheck the price at each decision boundary without upgrading a stale snapshot."""
+    if not quote.symbol.startswith("HK"):
+        return quote
+    stamp = _parse_iso(quote.provider_timestamp)
+    received = _parse_iso(quote.fetched_at)
+    if (stamp is None or stamp > observed or stamp.date() != observed.astimezone(SHANGHAI_TZ).date()
+            or (received is not None and (stamp > received or received > observed))):
+        return replace(quote, is_stale=True, provider_snapshot_fresh=False)
+    if not quote.is_stale and not _hk_price_in_window(stamp, observed, limit):
+        return replace(quote, is_stale=True, stale_seconds=(observed - stamp).total_seconds())
+    return quote
+
+
 def parse_tencent_batch(
     payload: str,
     requested_symbols: Sequence[str],
@@ -517,9 +537,8 @@ def parse_tencent_batch(
         fresh = False
         if provider_time is not None:
             age_seconds = (fetched_at.astimezone(SHANGHAI_TZ) - provider_time).total_seconds()
-            # Small provider/runner clock skew is tolerated; a quote far in the
-            # future is as unsafe as an old quote.
-            fresh = -30.0 <= age_seconds <= freshness_seconds
+            fresh = (_hk_price_in_window(provider_time, fetched_at, freshness_seconds)
+                     if symbol.startswith("HK") else -30.0 <= age_seconds <= freshness_seconds)
         parsed[symbol] = RealtimeQuote(
             symbol=symbol,
             name=str(fields[1] if len(fields) > 1 else "").strip(),
@@ -576,6 +595,7 @@ class TencentBatchQuoteFetcher:
     def fetch(
         self, symbols: Sequence[str], *, now: Optional[datetime] = None
     ) -> Dict[str, RealtimeQuote]:
+        started = time.monotonic()
         fetched_at = now or datetime.now(SHANGHAI_TZ)
         canonical = list(dict.fromkeys(canonical_symbol(symbol) for symbol in symbols))
         results: Dict[str, RealtimeQuote] = {}
@@ -622,10 +642,11 @@ class TencentBatchQuoteFetcher:
                         else "tencent_batch_fallback"
                     )
                     validation_rejections: Dict[str, str] = {}
+                    received_at = fetched_at + timedelta(seconds=time.monotonic() - started)
                     parsed = parse_tencent_batch(
                         payload,
                         unresolved,
-                        fetched_at=fetched_at,
+                        fetched_at=received_at,
                         freshness_seconds=self.freshness_seconds,
                         source=source,
                         validation_rejections=validation_rejections,
@@ -666,12 +687,12 @@ class TencentBatchQuoteFetcher:
                     if _quote_has_live_snapshot(quote):
                         continue
                     timestamp = _parse_iso(quote.provider_timestamp)
-                    age = (fetched_at.astimezone(SHANGHAI_TZ) - timestamp).total_seconds() if timestamp is not None else None
+                    age = (received_at - timestamp).total_seconds() if timestamp is not None else None
                     reason = validation_rejections.get(symbol) or (
                         "missing_price" if quote.price is None else
                         "missing_provider_timestamp" if timestamp is None else
-                        "future_provider_timestamp" if age < -30 else
-                        "stale_provider_timestamp" if age > self.freshness_seconds else
+                        "future_provider_timestamp" if age < (0 if symbol.startswith("HK") else -30) else
+                        "stale_provider_timestamp" if quote.is_stale else
                         "untradeable_quote"
                     )
                     rejections[reason] = rejections.get(reason, 0) + 1
@@ -862,17 +883,18 @@ def parse_longbridge_batch(
             age_seconds = (
                 fetched_at.astimezone(SHANGHAI_TZ) - provider_time
             ).total_seconds()
-            price_time_fresh = -30.0 <= age_seconds <= freshness_seconds
+            price_time_fresh = _hk_price_in_window(provider_time, fetched_at, freshness_seconds)
             provider_snapshot_fresh = bool(
-                realtime_entitled and price is not None and age_seconds >= -30.0
+                realtime_entitled and price is not None and age_seconds >= 0
+                and provider_time.date() == fetched_at.astimezone(SHANGHAI_TZ).date()
             )
         parsed[symbol] = RealtimeQuote(
             symbol=symbol,
             price=price,
             change_pct=change_pct,
             volume=volume,
-            provider_timestamp=_iso(provider_time) if provider_time else None,
-            fetched_at=_iso(fetched_at),
+            provider_timestamp=provider_time.isoformat() if provider_time else None,
+            fetched_at=fetched_at.astimezone(SHANGHAI_TZ).isoformat(),
             stale_seconds=max(0.0, age_seconds) if age_seconds is not None else None,
             provider_snapshot_fresh=provider_snapshot_fresh,
             is_stale=not price_time_fresh or price is None,
@@ -1114,6 +1136,7 @@ class LongbridgeBatchQuoteFetcher:
     def fetch(
         self, symbols: Sequence[str], *, now: Optional[datetime] = None
     ) -> Dict[str, RealtimeQuote]:
+        started = time.monotonic()
         fetched_at = now or datetime.now(SHANGHAI_TZ)
         canonical = list(
             dict.fromkeys(
@@ -1174,7 +1197,8 @@ class LongbridgeBatchQuoteFetcher:
                         parse_longbridge_batch(
                             records,
                             chunk,
-                            fetched_at=now or datetime.now(SHANGHAI_TZ),
+                            fetched_at=(now + timedelta(seconds=time.monotonic() - started)
+                                        if now else datetime.now(SHANGHAI_TZ)),
                             freshness_seconds=self.freshness_seconds,
                             realtime_entitled=bool(self.realtime_entitled),
                         )
@@ -1274,7 +1298,11 @@ class DecisionQuoteFetcher:
         self.last_diagnostics: Dict[str, Any] = {}
 
     def _expire_trade(self, quote: Optional[RealtimeQuote], selected_at: datetime) -> Optional[RealtimeQuote]:
-        if quote is None or quote.is_stale:
+        if quote is None:
+            return None
+        if quote.symbol.startswith("HK"):
+            return _guard_hk_trade(quote, selected_at, self.freshness_seconds)
+        if quote.is_stale:
             return quote
         timestamp = _parse_iso(quote.provider_timestamp)
         if timestamp is not None:
@@ -1348,7 +1376,7 @@ class DecisionQuoteFetcher:
         if stamp is None or stamp.date() != received.date():
             return None, "invalid_quote_timestamp"
         age = (received - stamp).total_seconds()
-        if age < 0 or age > min(self.freshness_seconds, 90.0):
+        if age < 0 or age > min(self.freshness_seconds, DEFAULT_FRESHNESS_SECONDS):
             return None, "stale_or_future_quote"
         if not self._in_tdx_session(received, exchange) or not self._in_tdx_session(stamp, exchange):
             return None, "outside_continuous_trading"
@@ -1400,7 +1428,9 @@ class DecisionQuoteFetcher:
         degradation_reasons: Dict[str, int] = {}
         longbridge_error = ""
         try:
-            longbridge = self.longbridge_fetcher.fetch(hk_symbols, now=fetched_at)
+            longbridge = self.longbridge_fetcher.fetch(
+                hk_symbols, now=fetched_at + timedelta(seconds=time.monotonic() - started)
+            )
         except Exception as exc:
             if not any(code.endswith(".HK") for code in tdx_codes.values()):
                 raise
@@ -1483,6 +1513,10 @@ class DecisionQuoteFetcher:
                     results[symbol] = fallback
                     primary_fallback_covered += 1
         tdx = self._tdx_fallback(results, tdx_codes, selected_at) if tdx_codes else {}
+        if tdx_codes:
+            finished = fetched_at + timedelta(seconds=time.monotonic() - started)
+            for symbol in hk_symbols:
+                results[symbol] = _guard_hk_trade(results[symbol], finished, self.freshness_seconds)
         self.last_diagnostics = {
             "baseline": "tencent_batch",
             "baseline_diagnostics": baseline_diagnostics,
@@ -1502,9 +1536,7 @@ class DecisionQuoteFetcher:
             "hk_degraded": bool(hk_symbols and upgraded != len(hk_symbols)),
             "hk_degradation_reasons": degradation_reasons,
             "hk_primary_fallback_fresh_covered": primary_fallback_covered,
-            "hk_tradeable_covered": (
-                upgraded - inactive_price_timestamps + primary_fallback_covered
-            ),
+            "hk_tradeable_covered": sum(not results[symbol].is_stale for symbol in hk_symbols),
             "longbridge_last_error": dict(
                 getattr(self.longbridge_fetcher, "last_error", {}) or {}
             ),
@@ -2649,6 +2681,7 @@ def _candidate_plan_payload(
     candidate: Mapping[str, Any],
     quote: RealtimeQuote,
     *,
+    observed_at: Optional[datetime] = None,
     confidence_multiplier: float = 1.0,
 ) -> Optional[Dict[str, Any]]:
     scope = str(candidate.get("scope") or "").strip().lower()
@@ -2666,8 +2699,13 @@ def _candidate_plan_payload(
     fetched_time = _parse_iso(quote.fetched_at)
     if fetched_time is None:
         return None
-    age = max(0.0, (fetched_time - provider_time).total_seconds())
-    if age is None or age < 0 or age > DEFAULT_FRESHNESS_SECONDS:
+    if symbol.startswith("HK"):
+        if not _hk_price_in_window(provider_time, fetched_time, DEFAULT_FRESHNESS_SECONDS):
+            return None
+        age = (max(observed_at or fetched_time, fetched_time) - provider_time).total_seconds()
+    else:
+        age = max(0.0, (fetched_time - provider_time).total_seconds())
+    if age > DEFAULT_FRESHNESS_SECONDS:
         return None
 
     plan = candidate.get("plan")
@@ -2855,6 +2893,7 @@ def enqueue_adaptive_plan_reviews(
         payload = _candidate_plan_payload(
             candidate,
             quote,
+            observed_at=now,
             confidence_multiplier=(
                 confidence_multipliers.get(symbol, 1.0)
                 if confidence_multipliers is not None
@@ -4689,6 +4728,12 @@ def run_cycle(
     shadow_freshness_seconds: float = DEFAULT_FRESHNESS_SECONDS,
     private_watch_config: Optional[Mapping[str, Any]] = None,
 ) -> CycleResult:
+    cycle_start = time.monotonic()
+
+    def checked_quotes(batch: Sequence[RealtimeQuote]) -> List[RealtimeQuote]:
+        observed = now.astimezone(SHANGHAI_TZ) + timedelta(seconds=time.monotonic() - cycle_start)
+        return [_guard_hk_trade(item, observed, shadow_freshness_seconds) for item in batch]
+
     ledger_start = len(state.setdefault("event_ledger", []))
     clear_removed_adaptive_plan_reviews(
         state,
@@ -4845,6 +4890,7 @@ def run_cycle(
                 verification["primary_fallback_covered"] = int(
                     verification.get("primary_fallback_covered") or 0
                 ) + alternate_covered
+    quotes = checked_quotes(quotes)
     primary_valid = [
         quote
         for quote in quotes
@@ -5047,6 +5093,8 @@ def run_cycle(
 
     fast_until = _parse_iso(provider.get("fast_until"))
     fresh_risk_or_near = False
+    # Depth and shadow-state work can outlast a price that passed on receipt.
+    quotes = checked_quotes(quotes)
     for quote in quotes:
         reference = levels.get(quote.symbol, ReferenceLevels())
         conservative_quote = QuoteSnapshot(
