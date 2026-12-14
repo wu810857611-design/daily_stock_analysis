@@ -610,6 +610,31 @@ def _fresh_hk_intraday_rows(frame: pd.DataFrame, observed_at: datetime) -> pd.Da
     return frame.loc[stamps.between(oldest, local) & usable]
 
 
+def _corroborate_hk_stale(recovery: dict, evidence: Mapping[str, Any], finished: datetime) -> None:
+    """Cross-check responses only. Never merge fields or return a price to the ranking path."""
+    independent = recovery.get("independent") or {}
+    for code, price in independent.get("invalid_stale_prices", {}).items():
+        other = evidence.get(code, {})
+        received = _parse_datetime(other.get("received_at"))
+        stamp = _parse_datetime(other.get("price_at"))
+        if not independent.get("fresh_at_receipt"):
+            reason = "no_fresh_control"
+        elif other.get("conflict"):
+            reason = "tencent_price_conflict"
+        elif not received or not stamp:
+            reason = "no_valid_tencent_evidence"
+        elif (stamp.astimezone(SHANGHAI_TZ).date() != finished.astimezone(SHANGHAI_TZ).date()
+              or not 0 <= (finished - received).total_seconds() <= HK_QUOTE_FRESHNESS_SECONDS
+              or (received - stamp).total_seconds() <= HK_QUOTE_FRESHNESS_SECONDS):
+            reason = "invalid_evidence_time"
+        elif price != other.get("price"):
+            reason = "price_mismatch"
+        else:
+            independent.setdefault("corroborated_stale", {})[code] = other
+            continue
+        independent.setdefault("stale_check_failures", {})[code] = reason
+
+
 def _hk_intraday_availability(
     coverage: Mapping[str, Any], recovery: Mapping[str, Any], *, started: datetime, finished: datetime,
 ) -> Dict[str, Any]:
@@ -624,6 +649,7 @@ def _hk_intraday_availability(
         recent = set(independent.get("fresh_at_receipt", {}))
         if recent:
             stale = missing.intersection(independent.get("validated_stale_codes", ()))
+            stale.update(missing.intersection(independent.get("corroborated_stale", {})))
         # Each of these passed the price gate earlier in this same pull.
         expired = missing.intersection(recent.union(recovery.get("expired_before_finalisation", ()))) - stale
     unverified = missing - stale - expired
@@ -2132,8 +2158,20 @@ class MarketScanService:
             fresh &= verified
             recovery["invalid_receipt_codes"] = sorted(extra.loc[~verified, "code"])
             recovery["invalid_value_codes"] = sorted(extra.loc[~usable, "code"])
+            recovery["invalid_value_fields"] = {
+                extra.at[idx, "code"]: {
+                    field: ("not_finite_or_missing" if not math.isfinite(value) else
+                            "zero" if value == 0 else "negative")
+                    for field, value in row.items()
+                    if not math.isfinite(value) or (field != "change_pct" and value <= 0)
+                } for idx, row in numbers.loc[~usable].iterrows()
+            }
             valid = verified & usable
             within_window = (receipts - stamps).dt.total_seconds().le(HK_QUOTE_FRESHNESS_SECONDS)
+            recovery["invalid_stale_prices"] = {
+                row.code: row.price for row in extra.loc[verified & ~usable & ~within_window].itertuples()
+                if math.isfinite(row.price) and row.price > 0
+            }
             recovery["fresh_at_receipt"] = {
                 code: {"price_at": stamp, "received_at": metadata["live_received_at"][code]}
                 for code, stamp in extra.loc[valid & within_window, ["code", "provider_timestamp"]].values
@@ -2282,6 +2320,8 @@ class MarketScanService:
                     )
                     if intraday_targeted:
                         finished = self.clock()
+                        if quote_source == "tencent.hk_membership_batch":
+                            _corroborate_hk_stale(gap_recovery, metadata.get("stale_evidence", {}), finished)
                         metadata["intraday_availability"] = _hk_intraday_availability(
                             _hk_snapshot_coverage(frame, membership_codes), gap_recovery,
                             started=first_check, finished=finished,

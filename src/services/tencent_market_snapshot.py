@@ -68,6 +68,7 @@ def _parse_payload(
     freshness_seconds: float,
     closing: bool = False,
     rejection_counts: Optional[Counter] = None,
+    stale_evidence: Optional[dict] = None,
 ) -> Dict[str, Mapping[str, Any]]:
     expected = set(requested)
     parsed: Dict[str, Mapping[str, Any]] = {}
@@ -89,6 +90,19 @@ def _parse_payload(
         turnover = _number(fields[37] if len(fields) > 37 else None)
         timestamp = _provider_time(fields[30] if len(fields) > 30 else None)
         reason = _time_rejection(timestamp, now, freshness_seconds, closing)
+        # Retain only identity-checked evidence outside records. A zero/zero
+        # turnover pair can corroborate an old price, never a tradable quote.
+        if (stale_evidence is not None and reason == "stale_timestamp" and not closing
+                and provider_symbol.lower().startswith("r_hk")
+                and timestamp.date() == now.astimezone(SHANGHAI_TZ).date()
+                and price is not None and price > 0 and change_pct is not None
+                and (_eligible_turnover(volume, turnover, closing=False) or volume == turnover == 0)):
+            previous = stale_evidence.get(symbol)
+            if previous and previous.get("price") != price:
+                stale_evidence[symbol] = {"conflict": True}
+            else:
+                stale_evidence[symbol] = {"price": price, "price_at": timestamp.isoformat(),
+                                          "received_at": now.isoformat()}
         if not reason and (price is None or price <= 0 or change_pct is None
                            or not _eligible_turnover(volume, turnover, closing)):
             reason = "invalid_quote_values"
@@ -168,6 +182,7 @@ def load_fresh_hk_membership_snapshot(
         records: Dict[str, Mapping[str, Any]] = {}
         provider_errors: List[str] = []
         route_stats: List[Dict[str, Any]] = []
+        stale_evidence = {}
         for route_index, endpoint in enumerate(endpoints):
             if not unresolved:
                 break
@@ -192,7 +207,7 @@ def load_fresh_hk_membership_snapshot(
                     now=sampled_at,
                     freshness_seconds=freshness_seconds,
                     closing=closing,
-                    rejection_counts=rejection_counts,
+                    rejection_counts=rejection_counts, stale_evidence=stale_evidence,
                 )
             except Exception as exc:  # noqa: BLE001 - bounded provider fallback.
                 provider_errors.append(f"{route}:{type(exc).__name__}:{exc}")
@@ -213,14 +228,16 @@ def load_fresh_hk_membership_snapshot(
                 }
             )
             unresolved = [symbol for symbol in unresolved if symbol not in parsed]
-        return records, provider_errors, route_stats
+        return records, provider_errors, route_stats, stale_evidence
 
     chunk_size = max(1, int(chunk_size))
     batches = [canonical[i:i + chunk_size] for i in range(0, len(canonical), chunk_size)]
     records = {}
     provider_errors = []
     route_stats = []
-    for quotes, errors, routes in _read_batches(read_batch, batches):
+    stale_evidence = {}
+    for quotes, errors, routes, stale in _read_batches(read_batch, batches):
+        stale_evidence.update(stale)
         records.update(quotes)
         provider_errors.extend(errors)
         route_stats.extend(routes)
@@ -243,6 +260,7 @@ def load_fresh_hk_membership_snapshot(
         "as_of": provider_times[-1] if provider_times else "",
         "fetched_at": fetched_at.isoformat(timespec="seconds"),
         "source": "tencent.hk_membership_batch",
+        "stale_evidence": stale_evidence,
         "provider_errors": provider_errors,
         "route_stats": route_stats,
         "requested_count": len(canonical),

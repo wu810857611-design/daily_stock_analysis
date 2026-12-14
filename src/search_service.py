@@ -2588,6 +2588,13 @@ class SearchService:
         """检查是否有可用的搜索引擎"""
         return any(p.is_available for p in self._providers)
 
+    @property
+    def public_searxng_only(self) -> bool:
+        available = [p for p in self._providers if p.is_available]
+        return bool(available) and all(
+            isinstance(p, SearXNGSearchProvider) and p._use_public_instances for p in available
+        )
+
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
         """Build a cache key from query parameters."""
         return f"{query}|{max_results}|{days}"

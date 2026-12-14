@@ -4044,3 +4044,60 @@ def test_close_hkex_retries_dated_table_and_preserves_fallback_budget(
     else:
         assert recovery["attempts"] == {"HK00700": "recovered", "HK00981": "recovered"}
         assert diagnostics["hk_snapshot_coverage"]["covered_count"] == 2
+
+
+@pytest.mark.parametrize("peer_price,stamp,currency,control_age,expected", [
+    ("100", "20260728140500", "HKD", 5, True),
+    ("101", "20260728140500", "HKD", 5, False),
+    ("100", "20260727140500", "HKD", 5, False),
+    ("100", "20260728140500", "USD", 5, False),
+    ("100", "20260728140500", "HKD", 900, False),
+    ("100", "20260728143100", "HKD", 5, False),
+])
+def test_invalid_stale_response_requires_current_independent_agreement(
+    tmp_path, peer_price, stamp, currency, control_age, expected,
+):
+    import io
+
+    def tencent(codes):
+        fields = [""] * 76
+        fields[2], fields[3], fields[6] = "00981", peer_price, "0"
+        fields[30], fields[32], fields[37], fields[75] = stamp, "0", "0", currency
+        body = (_tencent_quote_line("hk00700", timestamp="20260728142955")
+                + 'v_r_hk00981="' + "~".join(fields) + '";')
+        return load_fresh_hk_membership_snapshot(
+            codes, now=NOW, opener=lambda *a, **kw: io.BytesIO(body.encode("gbk")), allow_empty=True)
+
+    def batch(symbols):
+        return intraday_session.parse_longbridge_batch([
+            {"symbol": "700.HK", "last_done": 100, "prev_close": 99, "volume": 10, "turnover": 1000,
+             "timestamp": NOW - timedelta(seconds=control_age)},
+            {"symbol": "981.HK", "last_done": 100, "prev_close": 100, "volume": 0, "turnover": None,
+             "timestamp": NOW - timedelta(seconds=1500)},
+        ], symbols, fetched_at=NOW, realtime_entitled=True)
+
+    service = _service(tmp_path, qwen=ReviewRecorder(), deepseek=ReviewRecorder(), hk_membership_loader=tencent)
+    service.hk_gap_snapshot_loader = lambda _: {"is_connect_universe": True, "records": []}
+    service.hk_independent_gap_loader = market_scan.ScanLongbridgeQuotes(
+        SimpleNamespace(fetch=batch, realtime_entitled=True))
+    result = service.run()
+    diag = result["diagnostics"]
+    independent = diag["hk_quote_gap_recovery"]["independent"]
+    assert ("HK00981" in independent.get("stale_check_failures", {})) == (not expected)
+    assert independent["invalid_value_fields"]["HK00981"] == {"volume": "zero", "amount": "not_finite_or_missing"}
+    coverage = diag["hk_snapshot_coverage"]
+    assert coverage["missing_codes"] == ["HK00981"]
+    assert coverage["intraday"]["unverified_codes"] == ([] if expected else ["HK00981"])
+    assert ("hk_connect_snapshot_incomplete" in result["operational_failures"]) == (not expected)
+    assert all(row["code"] != "HK00981" for row in result["candidates"])
+    assert [r["code"] for r in json.loads(service.config.hk_cache_path.read_text())["records"]] == ["HK00700"]
+
+
+@pytest.mark.parametrize("offset", [91, -1])
+def test_corroboration_rejects_old_or_future_tencent_receipt(offset):
+    independent = {"fresh_at_receipt": {"HK00700": {}}, "invalid_stale_prices": {"HK00981": 10.0}}
+    evidence = {"HK00981": {"price": 10.0, "received_at": (NOW - timedelta(seconds=offset)).isoformat(),
+                            "price_at": (NOW - timedelta(minutes=10)).isoformat()}}
+    market_scan_service_module._corroborate_hk_stale({"independent": independent}, evidence, NOW)
+    assert independent["stale_check_failures"] == {"HK00981": "invalid_evidence_time"}
+    assert "corroborated_stale" not in independent
