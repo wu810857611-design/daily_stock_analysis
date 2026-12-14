@@ -247,9 +247,12 @@ class ScanResearchCollector:
         announcements = {"status": "unavailable", "evidence_type": "official_announcement_index",
                          "content_reviewed": False, "items": [], "rejected_rows": []}
         shenzhen = szse_stock_code(code)
-        # A direct Shenzhen exchange index plus its official PDF may need more
-        # wall time than one index request. It still shares the candidate cap.
-        announcement_seconds = max(stage_limit, min(stage_limit * 1.5, 12.0)) if shenzhen else stage_limit
+        # Give the issuer, directory, index and PDF separate room when the
+        # candidate has spare time. Never borrow the normal news allocation.
+        spare = max(0.0, deadline - time.monotonic() - stage_limit)
+        announcement_seconds = stage_limit
+        if shenzhen or config.fundamental_fetch_timeout_seconds > stage_limit / 2:
+            announcement_seconds = max(stage_limit, min(stage_limit * 1.5, 12.0, spare))
         budget = stage("announcements", announcement_seconds)
         try:
             offshore = code.startswith("HK")
@@ -370,12 +373,19 @@ class ScanResearchCollector:
                 "items": []}
         has_company_news = False
         budget = stage("news")
+        from src.search_service import SearchService
+        service = None
         try:
-            from src.search_service import SearchService
             from src.services.alphasift_service import _get_dsa_search_service
             service = _get_dsa_search_service()
             if not service.is_available:
                 raise ResearchCallError("NotConfigured", "no available news provider")
+        except Exception as exc:
+            errors.append(f"news:{getattr(exc, 'error_class', type(exc).__name__)}")
+            service = None
+
+        def search_news():
+            nonlocal has_company_news
             search_budget = ResearchBudget(min(stage_limit / 2, max(0, budget.deadline - time.monotonic()) / 2),
                                            code, "news", events, config.fundamental_retry_max,
                                            config.fundamental_fetch_timeout_seconds)
@@ -394,11 +404,9 @@ class ScanResearchCollector:
                         provider=response.provider, items=items)
             if not response.success:
                 errors.append("news:provider_error")
-        except Exception as exc:
-            errors.append(f"news:{getattr(exc, 'error_class', type(exc).__name__)}")
 
-        if not has_company_news:
-            from src.search_service import SearchService
+        def issuer_news(source_budget):
+            nonlocal has_company_news
             stock_name = str(candidate.get("name") or code)
             terms = SearchService._company_identity_terms(stock_name)
             issuer = terms[-1] if terms else code.removeprefix("HK")
@@ -409,10 +417,14 @@ class ScanResearchCollector:
                 ("GoogleNewsRSS", f"google:issuer_news:{code}:{now.date()}",
                  lambda: rss_headlines(issuer, code, now, config.news_max_age_days)),
             ]
+            if issuer != keyword and not issuer.isdigit():
+                sources.append(("EastmoneyName", f"eastmoney:issuer_news:{code}",
+                                lambda: eastmoney_news(issuer)))
             for provider, key, fetch in sources:
                 try:
-                    rows = cached_call(budget, fetch, key, reserve_for_fallback=provider == "Eastmoney")
-                    admitted, counts = admit_news(rows, provider, code, stock_name, now,
+                    rows = cached_call(source_budget, fetch, key, reserve_for_fallback=provider != sources[-1][0])
+                    admitted, counts = admit_news(rows, "Eastmoney" if provider == "EastmoneyName" else provider,
+                                                  code, stock_name, now,
                                                   config.news_max_age_days)
                     news["fallback_diagnostics"][provider] = counts
                     if admitted:
@@ -426,6 +438,22 @@ class ScanResearchCollector:
                     news["fallback_diagnostics"][provider] = {"error": reason}
                     news.setdefault("fallback_status", "provider_error")
                     errors.append(f"news_fallback:{reason}")
+
+        # Public instances can all reject a query. Prefer issuer sources
+        # in that case, retaining time for search if neither has direct news.
+        issuer_first = getattr(service, "public_searxng_only", False)
+        if issuer_first:
+            direct = ResearchBudget(max(0, budget.deadline - time.monotonic()) * 2 / 3,
+                                    code, "news", events, budget.retry_max, budget.request_timeout)
+            issuer_news(direct)
+        if service is not None and not has_company_news:
+            try:
+                search_news()
+            except Exception as exc:
+                errors.append(f"news:{getattr(exc, 'error_class', type(exc).__name__)}")
+        if not issuer_first and not has_company_news:
+            issuer_news(budget)
+        news["direct_news_available"] = has_company_news
 
         report = fundamental["earnings"]["data"].get("financial_report") or {}
         missing = [f"valuation.{field}" for field in ("pe_ratio", "pb_ratio") if field not in valuation]

@@ -174,3 +174,11 @@ def test_confirmed_close_requires_agreeing_prices_and_nearby_timestamps(monkeypa
     monkeypatch.setattr(snapshot, "load_sina_hk_membership_snapshot",
                         lambda *_a, **_kw: payload(stamp + timedelta(seconds=seconds), price))
     assert bool(snapshot.load_confirmed_hk_closes(NOW.date(), {"HK00981"})["rows"]) is confirmed
+
+
+def test_conflicting_stale_routes_cannot_supply_price_evidence():
+    responses = iter([record(age=180, price="42.56"), record(age=160, price="42.57")])
+    result = load_fresh_hk_membership_snapshot(
+        ["HK00981"], now=NOW, opener=lambda *a, **kw: Response(next(responses)), allow_empty=True)
+    assert result["records"] == []
+    assert result["stale_evidence"]["HK00981"] == {"conflict": True}

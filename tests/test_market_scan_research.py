@@ -996,3 +996,33 @@ def test_secondary_issuer_headlines_after_empty_eastmoney(configured, monkeypatc
     assert news["fallback_diagnostics"]["Eastmoney"]["rejected"] == {"stale": 1}
     assert news["fallback_diagnostics"]["GoogleNewsRSS"] == {
         "received": 3, "admitted": 1, "rejected": {"future": 1, "no_issuer_headline": 1}}
+
+
+def test_public_search_only_prefers_direct_news_and_tries_name_after_stale_code(configured, monkeypatch):
+    ak, service = configured
+    service._providers = [SearXNGSearchProvider(use_public_instances=True)]
+    monkeypatch.setattr(service, "search_stock_news", lambda *a, **kw: pytest.fail("public search unnecessary"))
+
+    def news(symbol):
+        day = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=10 if symbol == "603259" else 0)
+        return pd.DataFrame([{"新闻标题": "药明康德发布季度业绩", "发布时间": day.date().isoformat(),
+                              "新闻链接": "https://finance.eastmoney.com/a/one.html", "文章来源": "测试媒体"}])
+
+    monkeypatch.setattr(ak, "stock_news_em", news)
+    evidence = ScanResearchCollector(3)(CANDIDATE)
+    block = evidence["announcements_and_news"]
+    assert block["direct_news_available"] and block["provider"] == "EastmoneyName"
+    assert block["fallback_diagnostics"]["Eastmoney"]["rejected"] == {"stale": 1}
+    assert "news" not in evidence["missing_fields"]
+
+
+def test_announcement_spare_budget_retains_news_stage(configured, monkeypatch):
+    from src.config import get_config
+    config = get_config()
+    config.fundamental_stage_timeout_seconds = 8
+    config.fundamental_fetch_timeout_seconds = 8
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    evidence = ScanResearchCollector(30)(CANDIDATE)
+    lookup = next(e for e in evidence["diagnostics"] if e["provider"].startswith("cninfo:issuer_lookup:"))
+    assert 3.9 <= lookup["timeout_budget"] <= 4
+    assert any(e["stage"] == "news" for e in evidence["diagnostics"])

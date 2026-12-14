@@ -36,7 +36,7 @@ def test_official_issuer_maps_use_https_and_validate_exact_identity(monkeypatch,
     def get(url, **kwargs):
         calls.append(url)
         assert url == f"https://www.cninfo.com.cn/new/data/{market}_stock.json"
-        assert kwargs["allow_redirects"] is False and kwargs["timeout"] == (1.5, 2)
+        assert kwargs["allow_redirects"] is False and kwargs["timeout"] == (2, 4)
         return Response({"stockList": [{"code": code, "orgId": "issuer"},
                                         {"code": code, "orgId": "invalid;query"}]})
 
@@ -54,7 +54,7 @@ def test_index_requests_first_page_once_with_exact_issuer_and_retains_truncation
     def post(url, **kwargs):
         calls.append(kwargs["data"])
         assert url == "https://www.cninfo.com.cn/new/hisAnnouncement/query"
-        assert kwargs["timeout"] == (1.5, 2) and kwargs["allow_redirects"] is False
+        assert kwargs["timeout"] == (2, 4) and kwargs["allow_redirects"] is False
         assert kwargs["data"]["stock"] == f"{identity},issuer"
         assert kwargs["data"]["searchkey"] == "" and kwargs["data"]["column"] == column
         assert kwargs["data"]["pageNum"] == "1" and kwargs["data"]["pageSize"] == "30"
@@ -120,7 +120,7 @@ def test_exact_issuer_uses_small_official_query_and_excludes_other_codes_and_cat
         calls.append(url)
         assert url == "https://www.cninfo.com.cn/new/information/topSearch/query"
         assert kwargs["data"] == {"keyWord": identity, "maxNum": "10"}
-        assert kwargs["timeout"] == (1.5, 2) and kwargs["allow_redirects"] is False
+        assert kwargs["timeout"] == (2, 4) and kwargs["allow_redirects"] is False
         return Response([
             {"code": "300474", "category": "A股", "orgId": "wrong-code"},
             {"code": identity, "category": "基金", "orgId": "wrong-category"},

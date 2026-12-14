@@ -79,7 +79,7 @@ def _cninfo_json(url: str, data: dict | None = None, *, expected_type: type = di
     kwargs = {} if data is None else {"data": data}
     record_isolated_phase("official_request_started")
     with method(url, headers={"Referer": "https://www.cninfo.com.cn/"},
-                stream=True, timeout=(1.5, 2), allow_redirects=False, **kwargs) as response:
+                stream=True, timeout=(2, 4), allow_redirects=False, **kwargs) as response:
         raw = _official_body(response, "index")
     record_isolated_phase("official_json_decode_started")
     try:

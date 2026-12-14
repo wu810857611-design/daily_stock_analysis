@@ -1364,7 +1364,9 @@ class ScanLongbridgeQuotes:
         independent = gap.get("independent") or {}
         stale = independent.get("stale_at_receipt") or {}
         missing = (diagnostics.get("hk_snapshot_coverage") or {}).get("missing_codes") or []
-        eligible = stale.keys() & set(missing) & set(independent.get("validated_stale_codes", stale))
+        validated = set(independent.get("validated_stale_codes", stale))
+        validated.update(independent.get("corroborated_stale", {}))
+        eligible = stale.keys() & set(missing) & validated
         codes = sorted(eligible, key=lambda code: (
             datetime.fromisoformat(stale[code]["received_at"]) - datetime.fromisoformat(stale[code]["price_at"]), code,
         ))
