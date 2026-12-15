@@ -37,10 +37,10 @@ jobs:
           python-version: '3.11'
           cache: pip
 
-      - name: 安装最小验收依赖
+      - name: 安装扫描程序依赖
         run: |
           python -m pip install --upgrade pip
-          pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0" "pandas>=2.0.0" "numpy>=1.24.0"
+          python -m pip install -r requirements.txt
 
       - name: 仅验证双模型结构化输出
         run: |

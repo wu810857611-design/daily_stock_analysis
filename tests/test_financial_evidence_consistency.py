@@ -62,3 +62,22 @@ def test_period_mismatch_and_future_rows_are_not_merged():
     result = adapter.get_fundamental_bundle("601857", financial_only=True)
     assert result["earnings"]["financial_report"]["revenue"] is None
     assert any("ReportPeriodMismatch" in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("prior,revenue,profit,expected", [
+    ("20250930", 100, -100, (20, 25)),  # smaller loss
+    ("20250930", 100, -50, (20, None)),  # reported growth contradicts the loss
+    ("20250930", 0, -100, (None, 25)),
+    ("20250630", 100, -100, (None, None)),
+])
+def test_sina_growth_requires_same_period_and_matching_amounts(prior, revenue, profit, expected):
+    frame = pd.DataFrame({"指标": ["营业总收入", "归母净利润", "营业总收入增长率", "归属母公司净利润增长率",
+                                  "经营现金流", "净资产收益率"],
+                          "20260930": [120, -75, 20, 25, 1, 2], prior: [revenue, profit, 0, 0, 1, 2]})
+    adapter, calls = adapter_for({"stock_financial_abstract": frame})
+    growth = adapter.get_fundamental_bundle("601857", financial_only=True)["growth"]
+    assert (growth["revenue_yoy"], growth["net_profit_yoy"]) == expected
+    if None not in expected:
+        assert len(calls) == 1
+        assert growth["field_provenance"]["net_profit_yoy"]["prior_period"] == "2025-09-30"
+        assert growth["field_sources"]["revenue_yoy"] == "stock_financial_abstract"

@@ -1026,3 +1026,44 @@ def test_announcement_spare_budget_retains_news_stage(configured, monkeypatch):
     lookup = next(e for e in evidence["diagnostics"] if e["provider"].startswith("cninfo:issuer_lookup:"))
     assert 3.9 <= lookup["timeout_budget"] <= 4
     assert any(e["stage"] == "news" for e in evidence["diagnostics"])
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_issuer", "too_old", "overlap", "unavailable"])
+def test_verified_empty_index_separates_older_context_from_current_coverage(configured, monkeypatch, case):
+    from src.config import get_config
+    config = get_config()
+    config.enable_fundamental_pipeline = False
+    config.fundamental_stage_timeout_seconds = 3
+    config.fundamental_fetch_timeout_seconds = 1
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+
+    def index(code, org_id, end, days):
+        if days == 3:
+            return {"rows": [], "query": {"total_announcements": 0, "has_more": False}}
+        assert days == 10 and end.date() == now.date() - timedelta(days=4)
+        if case == "unavailable":
+            raise ValueError("background lookup failed")
+        age = {"too_old": 15, "overlap": 3}.get(case, 14)
+        date = (now - timedelta(days=age)).date().isoformat()
+        return {"rows": [{"代码": code, "orgId": "other" if case == "wrong_issuer" else org_id,
+                          "公告时间": date, "公告标题": "历史公告",
+                          "公告链接": "https://static.cninfo.com.cn/finalpage/fixture.pdf"}],
+                "query": {"total_announcements": 1}}
+
+    monkeypatch.setattr("src.services.market_scan_research.cninfo_announcement_index", index)
+    monkeypatch.setattr("src.services.market_scan_research.announcement_excerpt",
+                        lambda *_: {"body_excerpt_available": True, "excerpt": "历史公告摘录"})
+    evidence = ScanResearchCollector(6)(CANDIDATE)
+    recent = evidence["announcements"]
+    assert recent["status"] == "no_results" and recent["items"] == [] and not recent["body_excerpt_count"]
+    assert "announcement_body" in evidence["missing_fields"] and evidence["status"] != "complete"
+    older = evidence["historical_announcements"]
+    assert older["content_reviewed"] is False and older["evidence_type"] == "historical_context_only"
+    if case == "valid":
+        assert older["body_excerpt_count"] == 1
+    elif case == "unavailable":
+        assert older["status"] == "unavailable" and any(
+            error.startswith("historical_announcements:") for error in evidence["errors"])
+    else:
+        assert older["status"] == "invalid_payload" and not older["items"]

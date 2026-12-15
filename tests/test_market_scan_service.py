@@ -4101,3 +4101,30 @@ def test_corroboration_rejects_old_or_future_tencent_receipt(offset):
     market_scan_service_module._corroborate_hk_stale({"independent": independent}, evidence, NOW)
     assert independent["stale_check_failures"] == {"HK00981": "invalid_evidence_time"}
     assert "corroborated_stale" not in independent
+
+
+def test_historical_excerpts_are_reviewable_but_never_fill_recent_coverage(tmp_path):
+    def research(_candidate):
+        return {"status": "partial", "missing_fields": ["announcement_body"],
+                "fundamentals": {"data": {"growth": {"data": {"revenue_yoy": 0, "net_profit_yoy": -5}}}},
+                "announcements": {"status": "no_results", "items": []},
+                "historical_announcements": {
+                    "evidence_type": "historical_context_only", "rejected_rows": [{"title": "rejected"}],
+                    "items": [{"published_date": "2026-07-20", "excerpt": "历史披露", "body_excerpt_available": True,
+                               "body_diagnostics": {"header_excerpt": "rejected"}}],
+                }}
+
+    reviewers = [ReviewRecorder(), ReviewRecorder()]
+    result = _service(tmp_path, qwen=reviewers[0], deepseek=reviewers[1], research_loader=research).run()
+    funnel = result["diagnostics"]["buy_funnel"]
+    fields = funnel["research_field_coverage"]
+    total = funnel["research_attempted_count"]
+    assert total > 0 and fields["revenue_yoy"] == fields["net_profit_yoy"] == total
+    assert fields["historical_announcement_index"] == fields["historical_announcement_excerpt"] == total
+    assert fields["announcement_body_excerpt"] == funnel["research_block_coverage"]["announcements"] == 0
+    assert funnel["research_complete_count"] == 0
+    for reviewer in reviewers:
+        candidate = reviewer.calls[0][0]
+        block = market_scan._review_input(candidate)["research_evidence"]["historical_announcements"]
+        assert block["items"][0]["excerpt"] == "历史披露" and "rejected" not in json.dumps(block)
+        assert candidate["facts"]["official_announcements"]["items"] == []

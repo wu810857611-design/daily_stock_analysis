@@ -73,8 +73,11 @@ _MULTIDAY_RETURN_PREFIX = re.compile(
     r"(?:连续|最近|近|过去)\s*(?:[2-9]|[1-9][0-9]+|[二三四五六七八九两]|"
     r"[一二三四五六七八九]?十[一二三四五六七八九]?)\s*(?:个?\s*交易)?\s*$"
 )
+# A bare "20日" can also be a calendar day. Only interpret scanner
+# horizons as returns, never a suffix of a date, identifier or other number.
+_MOMENTUM_WINDOW = re.compile(r"(?<![\dA-Za-z])(?P<days>20|60)\s*(?:个?\s*交易)?\s*$")
 _CLAIMS = {
-    "change_pct": rf"(?P<label>日(?:内)?(?:涨跌幅|涨幅|跌幅|涨跌)|日涨|日跌|当日涨幅|当日跌幅)\s*(?:约|为|达|达到|了|：|:|=)?\s*(?P<number>{_NUMBER})\s*[%％]",
+    "change_pct": rf"(?P<label>日(?:内)?(?:涨跌幅|涨幅|跌幅|涨跌)|日涨|日跌|当日涨幅?|当日跌幅?)\s*(?:约|为|达|达到|了|：|:|=)?\s*(?P<number>{_NUMBER})\s*[%％]",
     "price": rf"(?:快照价|最新价|现价|当前价)\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(港元|港币|人民币|元|HKD|CNY)?",
     "amount": rf"成交额\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(亿|万)?\s*(港元|港币|人民币|元|HKD|CNY)?",
     "pe": rf"(?:(?<![A-Za-z])PE(?![A-Za-z])(?:\(TTM\))?|市盈率(?:\(TTM\))?)\s*(?:约|为|：|:|=)?\s*({_NUMBER})",
@@ -181,9 +184,21 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 if news and (int(news[1] or day.year), int(news[2]), int(news[3])) == (day.year, day.month, day.day):
                     reported = float(news[5]) * (-1 if news[4] == "跌" else 1)
                     records.setdefault(("change_pct", day), set()).add(reported)
+                # Intraday reports must name the issuer at the price and
+                # carry the trading date in the text, not just the crawl date.
+                snippet = str(item.get("snippet") or "")
+                if re.findall(r"(?<!\d)\d{6}(?!\d)", title) == [code]:
+                    dates = re.findall(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日", snippet)
+                    if dates and all((int(y or day.year), int(m), int(d)) == (day.year, day.month, day.day)
+                                     for y, m, d in dates):
+                        for direction, number in re.findall(
+                            rf"截至发稿[，,]\s*{re.escape(name)}股价报\d+(?:\.\d+)?元(?:/股)?"
+                            r"[，,]\s*日(涨|跌)幅(?:达|为)?(\d+(?:\.\d+)?)\s*[%％]", snippet,
+                        ):
+                            records.setdefault(("intraday_news", day), set()).add(
+                                float(number) * (-1 if direction == "跌" else 1))
                 if not title.startswith(f"{name}{code}龙虎榜数据"):
                     continue
-                snippet = str(item.get("snippet") or "")
                 if f"交易所{day.year}年{day.month}月{day.day}日公布" not in snippet:
                     continue
                 values = re.findall(re.escape(name) + r"当日收报[^。；]{0,100}?成交额(\d+(?:\.\d+)?)(亿|万)元?", snippet)
@@ -193,7 +208,8 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
     return records
 
 
-def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: str) -> set[float] | None:
+def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: str, *,
+                  same_day: bool = False) -> set[float] | None:
     """None denotes a snapshot claim; a dated claim needs one unambiguous source value."""
     if field not in {"pe", "amount", "change_pct"}:
         return None
@@ -205,7 +221,11 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
         scope = re.search(r"(?<![\d-])((?:\d{4}-)?\d{1,2}[-月]\d{1,2})日?"
                           r"(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|涨停|收报|收盘)[^。；]{0,48}$", clause)
     else:
-        scope = re.search(r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2})日?$", clause)
+        date_label = r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2})"
+        scope = re.search(date_label + r"日?$", clause)
+        if same_day and not scope:
+            # Bind 当日 only to an immediately preceding dated news clause.
+            scope = re.search(date_label + r"日(?:新闻|媒体|报道)[^，,；;。！？\d]{0,48}[，,]\s*$", clause)
     if not scope or re.search(r"当前|今日|今天|最新|快照|同行|行业|同业|板块|市场整体|另一|其他公司", scope[0]):
         return None
     token = scope[1].replace("年", "-").replace("月", "-")
@@ -222,7 +242,9 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
             return set()
     values = set()
     for (kind, day), numbers in records.items():
-        if kind == field and (day.year, day.month, day.day)[-len(parts):] == parts:
+        intraday_news = (kind == "intraday_news" and field == "change_pct" and same_day
+                         and not re.search(r"收盘|收市|全天|尾盘", scope[0]))
+        if (kind == field or intraday_news) and (day.year, day.month, day.day)[-len(parts):] == parts:
             values.update(numbers)
     return values
 
@@ -265,13 +287,17 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                     errors.append({"field": field, "error": "invalid_numeric_format",
                                    "claim": match.group(0), **context})
                     continue
+                momentum_field = None
                 if (field == "change_pct"
-                        and match.group("label") in {"日涨", "日跌", "日涨幅", "日跌幅", "日涨跌幅", "日涨跌"}
-                        and _MULTIDAY_RETURN_PREFIX.search(text[max(0, match.start() - 32):match.start()])):
-                    # An explicit multi-day window is not today's return.
-                    # Keep the original risk; echoes and same-sentence daily
-                    # claims still undergo their independent numeric checks.
-                    continue
+                        and match.group("label") in {"日涨", "日跌", "日涨幅", "日跌幅", "日涨跌幅", "日涨跌"}):
+                    prefix = text[context_start:match.start()]
+                    horizon = _MOMENTUM_WINDOW.search(prefix)
+                    if horizon and not re.search(
+                            r"(?:月|年|[./\-]|第|截至|截止|于|周[一二三四五六日])\s*$", prefix[:horizon.start()]
+                    ):
+                        momentum_field = "momentum" + horizon["days"]
+                    elif _MULTIDAY_RETURN_PREFIX.search(prefix):
+                        continue  # Other explicit windows are outside the daily contract.
                 if field in {"pe", "pb"}:
                     research_date = re.match(
                         r"(\d{4}-\d{2}-\d{2})\s*(?:[A-Za-z\u4e00-\u9fff]{2,12}口径研究估值|(?:研究|估值)(?:口径|日期|时点))",
@@ -303,14 +329,21 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                     # echoes and any absolute amount claims still get checked.
                     continue
                 value = float(literal.replace(",", ""))
-                sourced = _dated_values(field, text[context_start:match.start()], dated, cutoff,
-                                        text[match.end():match.end() + 52])
+                sourced = _dated_values(
+                    field, text[context_start:match.start()], dated, cutoff, text[match.end():match.end() + 52],
+                    same_day=field == "change_pct" and match.group("label").startswith("当日"),
+                )
                 if sourced is not None and len(sourced) != 1:
                     errors.append({"field": field, "error": "unsupported_dated_claim",
                                    "claim": match.group(0), **context})
                     continue
                 dated_value = next(iter(sourced)) if sourced else None
                 reference = dated_value if dated_value is not None else expected.get(field)
+                if momentum_field:
+                    ratio = candidate.get(momentum_field)
+                    reference = (ratio * 100 if isinstance(ratio, (int, float)) and not isinstance(ratio, bool)
+                                 and math.isfinite(ratio) else None)
+                    context["horizon"] = momentum_field
                 if reference is None:
                     errors.append({"field": field, "observed": value,
                                    "error": "unsupported_snapshot_claim", "claim": match.group(0), **context})
@@ -318,10 +351,10 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                 direction = 0
                 if field == "change_pct":
                     label = match.group("label")
-                    if label in {"日跌", "日跌幅", "日内跌幅", "当日跌幅"}:
+                    if label in {"日跌", "日跌幅", "日内跌幅", "当日跌幅", "当日跌"}:
                         direction = -1
                         value = -abs(value)
-                    elif label in {"日涨", "日涨幅", "日内涨幅", "当日涨幅"}:
+                    elif label in {"日涨", "日涨幅", "日内涨幅", "当日涨幅", "当日涨"}:
                         direction = 1
                 if field == "amount":
                     multiplier = {"亿": 1e8, "万": 1e4}.get(match.group(2), 1)
