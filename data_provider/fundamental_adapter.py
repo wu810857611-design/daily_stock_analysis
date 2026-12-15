@@ -291,6 +291,38 @@ def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series
     return df.iloc[0]
 
 
+def _verified_abstract_growth(frame: pd.DataFrame, row: pd.Series, period: str, growth: dict) -> None:
+    """Sina's growth labels omit 同比. Require the matching prior-year amounts."""
+    if not re.fullmatch(r"\d{4}-(?:03-31|06-30|09-30|12-31)", period):
+        return
+    prior_period = str(int(period[:4]) - 1) + period[4:]
+    previous = frame[frame["报告期"] == prior_period]
+    if len(previous) != 1 or (frame["报告期"] == period).sum() != 1:
+        return
+
+    def exact(series: pd.Series, label: str) -> Optional[float]:
+        return _safe_float(_pick_by_keywords(series[series.index == label], [label]))
+
+    for field, label, rate_label in (
+        ("revenue_yoy", "营业总收入", "营业总收入增长率"),
+        ("net_profit_yoy", "归母净利润", "归属母公司净利润增长率"),
+    ):
+        if growth.get(field) is not None:
+            continue
+        current, prior = exact(row, label), exact(previous.iloc[0], label)
+        reported = exact(row, rate_label)
+        if current is None or not prior or reported is None:
+            continue
+        # A narrowing loss is positive. Never infer a rate from a zero base.
+        computed = (current - prior) / abs(prior) * 100
+        if math.isclose(computed, reported, rel_tol=0, abs_tol=0.000001):
+            growth[field] = reported
+            growth.setdefault("field_provenance", {})[field] = {
+                "indicator": rate_label, "report_date": period, "prior_period": prior_period,
+                "basis": "verified_yoy", "unit": "percentage_points",
+            }
+
+
 class AkshareFundamentalAdapter:
     """AkShare adapter for fundamentals, capital flow and dragon-tiger signals."""
 
@@ -387,7 +419,8 @@ class AkshareFundamentalAdapter:
             result["errors"].extend(fin_errors)
             if fin_df is None:
                 continue
-            row = _extract_latest_row(normalized_financial_frame(fin_df), stock_code)
+            normalized = normalized_financial_frame(fin_df)
+            row = _extract_latest_row(normalized, stock_code)
             if row is None:
                 continue
             report_date = _normalize_report_date(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"] + ["日期"]))
@@ -410,11 +443,17 @@ class AkshareFundamentalAdapter:
             if existing and (not report_date or report_date != existing.get("report_date")):
                 result["errors"].append(f"{fin_source}:ReportPeriodMismatch")
                 continue  # Never combine different accounting periods.
+            if (financial_only and fin_source == "stock_financial_abstract" and report_date
+                    and "指标" in fin_df.columns and "报告期" in normalized.columns):
+                _verified_abstract_growth(normalized, row, report_date, growth)
+            provenance = growth.pop("field_provenance", {})
             for field, value in growth.items():
                 if result["growth"].get(field) is None:
                     result["growth"][field] = value
                     if value is not None:
                         result["growth"].setdefault("field_sources", {})[field] = fin_source
+                        if field in provenance:
+                            result["growth"].setdefault("field_provenance", {})[field] = provenance[field]
             for field, value in report.items():
                 if existing.get(field) is None:
                     existing[field] = value

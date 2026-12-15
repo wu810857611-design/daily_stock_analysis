@@ -22,6 +22,11 @@ from src.services.research_evidence import (
 )
 
 
+# Only when the current window was explicitly empty. Keep this separate
+# from evidence used for freshness, completeness and trading decisions.
+_BACKGROUND_DAYS = 14
+
+
 def meaningful(value: Any) -> bool:
     """Metadata and containers containing only nulls are not research evidence."""
     if isinstance(value, Mapping):
@@ -246,6 +251,9 @@ class ScanResearchCollector:
 
         announcements = {"status": "unavailable", "evidence_type": "official_announcement_index",
                          "content_reviewed": False, "items": [], "rejected_rows": []}
+        recent = announcements
+        background = {}
+        earliest = now - timedelta(days=config.news_max_age_days)
         shenzhen = szse_stock_code(code)
         # Give the issuer, directory, index and PDF separate room when the
         # candidate has spare time. Never borrow the normal news allocation.
@@ -297,12 +305,25 @@ class ScanResearchCollector:
                 announcement_key = f"cninfo:announcements:{code}:{now.date()}"
                 index = cached_call(budget, lambda: cninfo_announcement_index(
                     code, org_id, now, config.news_max_age_days), announcement_key)
+                # Query one *disjoint* older page only for a verified empty
+                # response. Never mask a failed lookup or rejected current row.
+                previous_end = earliest - timedelta(days=1)
+                older_days = _BACKGROUND_DAYS - config.news_max_age_days - 1
+                if (older_days >= 0 and not index["rows"] and index["query"].get("total_announcements") == 0
+                        and not index["query"].get("has_more")):
+                    recent.update(status="no_results", query=index["query"], body_excerpt_count=0)
+                    self._cache.pop(announcement_key, None)
+                    announcements = {"status": "unavailable", "evidence_type": "historical_context_only",
+                                     "content_reviewed": False, "items": [], "rejected_rows": []}
+                    background["historical_announcements"] = announcements
+                    announcement_key = f"cninfo:background:{code}:{previous_end.date()}:{older_days}"
+                    index = cached_call(budget, lambda: cninfo_announcement_index(
+                        code, org_id, previous_end, older_days), announcement_key)
             hosts = ({SZSE_ANNOUNCEMENT_HOST} if source == "szse" else
                      {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"})
             announcements["query"] = index["query"]
             items = []
             invalid_rows = 0
-            earliest = now - timedelta(days=config.news_max_age_days)
             for row in index["rows"]:
                 url = str(row.get("公告链接") or "")
                 host = (urlparse(url).hostname or "").lower()
@@ -319,7 +340,9 @@ class ScanResearchCollector:
                     # Mainland CNINFO indices use local midnight for date-only
                     # rows. Match the calendar-date range sent to the index.
                     date_only = not offshore and published.time() == wall_time.min
-                    if date_only:
+                    if background:
+                        in_window = now.date() - timedelta(days=_BACKGROUND_DAYS) <= published.date() < earliest.date()
+                    elif date_only:
                         in_window = earliest.date() <= published.date() <= now.date()
                     else:
                         in_window = earliest <= published <= datetime.now(now.tzinfo)
@@ -359,15 +382,18 @@ class ScanResearchCollector:
                     item["body_status"] = getattr(exc, "error_class", type(exc).__name__)
                     if getattr(exc, "evidence_diagnostics", None):
                         item["body_diagnostics"] = exc.evidence_diagnostics
-                    errors.append(f"announcement_body:{item['body_status']}")
+                    section = "historical_announcement_body" if background else "announcement_body"
+                    errors.append(f"{section}:{item['body_status']}")
             announcements["body_excerpt_count"] = sum(has_announcement_excerpt(item) for item in announcements["items"])
             if not items:
                 self._cache.pop(announcement_key, None)
             if invalid_rows and not items:
                 announcements["status"] = "invalid_payload"
-                errors.append("announcements:invalid_identity_source_or_date")
+                section = "historical_announcements" if background else "announcements"
+                errors.append(f"{section}:invalid_identity_source_or_date")
         except Exception as exc:
-            errors.append(f"announcements:{getattr(exc, 'error_class', type(exc).__name__)}")
+            section = "historical_announcements" if background else "announcements"
+            errors.append(f"{section}:{getattr(exc, 'error_class', type(exc).__name__)}")
 
         news = {"status": "unavailable", "evidence_type": "news_search_not_verified_exchange_announcements",
                 "items": []}
@@ -469,14 +495,14 @@ class ScanResearchCollector:
                     if not _finite_number(fundamental["growth"]["data"].get(field))]
         if not has_company_news:
             missing.append("news")
-        if not announcements.get("body_excerpt_count"):
+        if not recent.get("body_excerpt_count"):
             missing.append("announcement_body")
 
-        has_data = meaningful(fundamentals.get("data")) or bool(news["items"] or announcements["items"])
+        has_data = meaningful(fundamentals.get("data")) or bool(news["items"] or recent["items"])
         status = "complete" if not missing else "partial" if has_data else "unavailable"
         return {"attempted": True, "status": status,
                 "fetched_at": datetime.now(timezone.utc).isoformat(), "fundamentals": fundamentals,
-                "announcements_and_news": news, "announcements": announcements,
+                "announcements_and_news": news, "announcements": recent, **background,
                 "diagnostics": events, "errors": errors,
                 "missing_fields": missing,
                 "simulation_only": True, "auto_order_enabled": False}

@@ -2917,7 +2917,9 @@ class MarketScanService:
         research_status_counts = {"complete": 0, "partial": 0, "unavailable": 0}
         research_block_counts = {"fundamentals": 0, "news": 0, "announcements": 0}
         research_field_counts = {key: 0 for key in ("pe_ratio", "pb_ratio", "dated_financial_report", "revenue",
-                                                   "net_profit_parent", "operating_cash_flow", "roe", "announcement_body_excerpt")}
+                                                   "net_profit_parent", "operating_cash_flow", "roe", "announcement_body_excerpt",
+                                                   "revenue_yoy", "net_profit_yoy", "historical_announcement_index",
+                                                   "historical_announcement_excerpt")}
         research_errors: Dict[str, List[str]] = {}
         review_payload = []
         self._begin_stage(
@@ -3023,6 +3025,14 @@ class MarketScanService:
                 research_field_counts["announcement_body_excerpt"] += int(any(
                     has_announcement_excerpt(item) for item in (blocks["announcements"] or [])
                 ))
+                growth = as_mapping(as_mapping(fundamental_data.get("growth")).get("data"))
+                for field in ("revenue_yoy", "net_profit_yoy"):
+                    research_field_counts[field] += int(_finite_float(growth.get(field)) is not None)
+                historical = research_block("historical_announcements", "items") or []
+                research_field_counts["historical_announcement_index"] += int(meaningful(historical))
+                research_field_counts["historical_announcement_excerpt"] += int(any(
+                    has_announcement_excerpt(item) for item in historical
+                ))
                 errors = research_evidence.get("errors")
                 if isinstance(errors, list) and errors:
                     research_errors[code] = [str(item) for item in errors[:3]]
@@ -3054,7 +3064,7 @@ class MarketScanService:
             # either duplicate representation supplied to a model reviewer.
             review_research = payload.get("research_evidence") or {}
             review_research.pop("diagnostics", None)
-            for block in (review_research.get("announcements"),
+            for block in (review_research.get("announcements"), review_research.get("historical_announcements"),
                           (payload.get("facts") or {}).get("official_announcements")):
                 if not isinstance(block, dict):
                     continue

@@ -562,3 +562,51 @@ def test_issuer_news_return_is_checked_for_its_date_without_replacing_current_re
     assert errors("PE 873倍")[0]["error"] == "snapshot_claim_mismatch"
     item["title"] = item["title"].replace("模塑科技", "其他公司")
     assert errors(news)[0]["error"] == "unsupported_dated_claim"
+
+
+def test_scanner_returns_use_their_own_horizon_and_keep_daily_checks():
+    candidate = {"code": "000026", "change_pct": 3.2, "momentum20": 0.22706422, "momentum60": -0.121}
+    review = {"numeric_facts": numeric_facts(candidate), "risks": ["20日涨约22.7%，60个交易日跌12.1%，当日涨3.2%"]}
+    assert not validate_review_facts(review, candidate, require_echo=True)
+    for claim in ("20日涨3.2%", "20日跌22.7%", "60日涨12.1%", "20日涨22.7%，今日涨22.7%",
+                  "12月20日涨22.7%", "2026-12-20日涨22.7%", "120日涨22.7%", "1日涨22.7%",
+                  "20日涨2,2.7%", "第20日涨22.7%", "20日涨幅22.7%，当日跌3.2%"):
+        assert validate_review_facts({"facts": [claim]}, candidate), claim
+    assert validate_review_facts(review, {**candidate, "momentum20": None})
+    assert validate_review_facts({**review, "numeric_facts": {"change_pct": 22.7}}, candidate, require_echo=True)
+
+
+def test_dated_news_same_day_is_bound_to_issuer_date_and_explicit_report():
+    news = {"published_date": "2026-12-14", "title": "午后，直线拉升！600408，涨停炸板",
+            "snippet": "12月14日午后，煤炭走强。截至发稿，安泰集团股价报3.87元/股，日涨幅达8.4%，换手率17.78%"}
+    candidate = {"code": "600408", "name": "安泰集团", "change_pct": 0,
+                 "facts": {"snapshot_fetched_at": "2026-12-15T10:26:57+08:00"},
+                 "research_evidence": {"announcements_and_news": {"items": [news]}}}
+    claim = "12月14日新闻显示该股午后直线拉升涨停后反复炸板，当日涨幅8.4%"
+
+    def errors(text):
+        return validate_review_facts({"facts": [text]}, candidate)
+
+    assert not errors(claim)
+    assert errors(claim.replace("8.4", "0"))
+    assert errors(claim.replace("14日", "13日"))
+    assert errors(claim.replace("当日", "今日"))
+    assert errors(claim + "，当日涨幅8.4%")
+    assert errors(claim.replace("新闻", "快照"))
+    assert errors(claim.replace("午后", "收盘"))
+    assert errors("12月14日新闻显示该股午后拉升，当日涨幅8.4%，今日涨8.4%")
+    news["snippet"] = news["snippet"].replace("安泰集团", "其他公司")
+    assert errors(claim)
+    news.update(title="12月14日安泰集团涨6.68%，基金重仓该股", snippet="")
+    assert not errors("12月14日新闻报道山西证券一个月前给出买入评级，当日涨6.68%")
+    assert errors("12月14日新闻报道，当日跌6.68%")
+
+
+def test_momentum_retry_points_to_ratio_instead_of_daily_snapshot():
+    from scripts.market_scan import ReviewResponseError, _review_retry_feedback
+
+    candidate = {"code": "000026", "change_pct": 3.2, "momentum20": 0.22706422}
+    errors = validate_review_facts({"facts": ["20日涨3.2%"]}, candidate)
+    exc = ReviewResponseError("response_numeric_fact_mismatch", numeric_errors={"000026": errors})
+    feedback = _review_retry_feedback(exc, [candidate])
+    assert feedback["numeric_errors"]["000026"] == [{"field": "momentum20", "expected_ratio": 0.22706422}]

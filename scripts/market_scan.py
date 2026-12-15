@@ -121,6 +121,7 @@ MARKET_SCAN_REVIEW_SYSTEM_PROMPT = """
 必须明确数据不足，绝不补造新闻、资金流、主力意图、政策或价格。
 输入中的 announcements_and_news 可能只是新闻检索结果，除非明确标注为已验证交易所公告，
 不得把它写成公司正式公告。
+historical_announcements 仅作历史背景，引用时标明披露日期，不得当作近期事件或补齐近期公告缺口。
 
 即使用户没有提供分时图、K线、盘口或成交量，也必须优先使用系统主动取得且带
 来源、授权状态和时间戳的数据，不得把“用户未上传截图”当成停止研究的理由。
@@ -140,6 +141,7 @@ MARKET_SCAN_REVIEW_SYSTEM_PROMPT = """
 多日表格中未列入契约的价格、公告中的回购授权上限和截至某日的累计区间都不属于单日成交。契约未列出所需日期或价格角色时，只写能核实的回购事项和风险，省略对应价格。明确未回购的期间不得写成有成交。
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。
+20日和60日区间涨跌幅按 momentum20、momentum60 的小数值乘100后表示为百分比，不得写入日涨跌幅。
 今日涨跌幅使用契约change_pct；若引用历史新闻涨跌幅，须写明对应日期和新闻来源，以发行人对应的报道原值为准。
 历史公告或其他来源的估值与当前numeric_fact_contract冲突时，不得用历史数字覆盖快照，
 也不得将两者当作同一口径。当前输出结构不能安全并列这些数字时，应保留来源、日期、
@@ -420,6 +422,9 @@ def _review_retry_feedback(
                 hints.append({"field": field, "error": kind, "expected": source.get(field.removeprefix("buyback_")),
                               "date": source.get("date"), "currency": source.get("currency")})
                 continue
+            if field == "change_pct" and error.get("horizon") in {"momentum20", "momentum60"}:
+                hints.append({"field": error["horizon"], "expected_ratio": candidate.get(error["horizon"])})
+                continue
             if kind in {"dated_claim_mismatch", "unsupported_dated_claim"} and field in {"pe", "amount", "change_pct"}:
                 hints.append({"field": field, "error": kind, "expected": error.get("expected")})
                 continue
@@ -480,7 +485,8 @@ def _isolated_review_request(callback: Callable[[], Mapping[str, Any]], timeout:
 
 def _review_input(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     evidence = {**candidate, "numeric_fact_contract": fact_contract(candidate)}
-    for parent, key in (("research_evidence", "announcements"), ("facts", "official_announcements")):
+    for parent, key in (("research_evidence", "announcements"),
+                        ("research_evidence", "historical_announcements"), ("facts", "official_announcements")):
         blocks = evidence.get(parent)
         if not isinstance(blocks, Mapping):
             continue
