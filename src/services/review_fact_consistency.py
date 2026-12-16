@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Mapping
 
 from src.services.market_scan_research import has_announcement_excerpt
@@ -148,7 +148,12 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
         return {}
     code = str(candidate.get("code") or "")
     name = str(candidate.get("name") or "")
-    if not re.fullmatch(r"\d{6}", code) or not name or not cutoff:
+    offshore = bool(re.fullmatch(r"HK\d{5}", code))
+    try:
+        current = date.fromisoformat(cutoff)
+    except ValueError:
+        return {}
+    if not name or not (offshore or re.fullmatch(r"\d{6}", code)):
         return {}
     records = {}
     for block, field in (("announcements", "pe"), ("announcements_and_news", "amount")):
@@ -162,7 +167,28 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 day = date.fromisoformat(str(item.get("published_date") or "")[:10])
             except ValueError:
                 continue
-            if day.isoformat() >= cutoff:
+            if day >= current:
+                continue
+            if offshore:
+                # A multi-stock wire can quote many prices. Only use a named,
+                # code-adjacent move in a timestamped intraday bulletin.
+                if block != "announcements_and_news" or item.get("headline_only"):
+                    continue
+                try:
+                    published = datetime.fromisoformat(str(item.get("published_at") or ""))
+                except ValueError:
+                    continue
+                if not published.tzinfo or published.date() != day:
+                    continue
+                for sentence in re.split(r"[。；;！？\n]", str(item.get("snippet") or "")):
+                    if not sentence.startswith("截至发稿") or re.search(r"\d+月\d+日|昨日|前日|收盘", sentence):
+                        continue
+                    for direction, number in re.findall(
+                        rf"[，,、]\s*{re.escape(name)}\s*[(（]{code[2:]}\.HK[)）]\s*"
+                        r"(涨|跌)(\d+(?:\.\d+)?)\s*[%％]", sentence,
+                    ):
+                        records.setdefault(("intraday_news", day), set()).add(
+                            float(number) * (-1 if direction == "跌" else 1))
                 continue
             if field == "pe":
                 body = re.sub(r"\s+", "", str(item.get("excerpt") or ""))
@@ -219,15 +245,19 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
                           r"[^。！？]{0,85}动态$", clause)
     elif field == "amount":
         scope = re.search(r"(?<![\d-])((?:\d{4}-)?\d{1,2}[-月]\d{1,2})日?"
-                          r"(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|涨停|收报|收盘)[^。；]{0,48}$", clause)
+                          r"(?:(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|涨停|收报|收盘)[^。；;]{0,48}"
+                          r"|报道龙虎榜[：:]\s*当日(?:收(?:报)?\d+(?:\.\d+)?元[、，,])?"
+                          r"(?:(?:涨跌幅|换手率?)[+-]?\d+(?:\.\d+)?[%％][、，,]){0,2})$", clause)
     else:
         date_label = r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2})"
         scope = re.search(date_label + r"日?$", clause)
         if same_day and not scope:
             # Bind 当日 only to an immediately preceding dated news clause.
-            scope = re.search(date_label + r"日(?:新闻|媒体|报道)[^，,；;。！？\d]{0,48}[，,]\s*$", clause)
+            scope = re.search(date_label + r"日?(?:新闻|媒体|报道)(?:[^，,；;。！？\d]{0,48}[，,])?\s*$", clause)
     if not scope or re.search(r"当前|今日|今天|最新|快照|同行|行业|同业|板块|市场整体|另一|其他公司", scope[0]):
         return None
+    if field == "amount" and re.search(r"成交额|\d{1,2}[-月]\d{1,2}|次日|翌日|昨日", clause[scope.end(1):]):
+        return set()
     token = scope[1].replace("年", "-").replace("月", "-")
     parts = tuple(int(part) for part in token.split("-"))
     if field == "change_pct":

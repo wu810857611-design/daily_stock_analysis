@@ -8,17 +8,18 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import time
 from datetime import datetime, time as wall_time, timedelta, timezone
 from typing import Any, Callable, Mapping
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 from src.services.scan_news_fallbacks import admit_news, eastmoney_news, rss_headlines
 from src.services.research_execution import ResearchCallError, run_isolated
 from src.services.research_evidence import (
     announcement_document_url, announcement_excerpt, cninfo_issuer, cninfo_announcement_index, cninfo_issuers, recent_valuation,
-    SZSE_ANNOUNCEMENT_HOST, szse_announcement_index, szse_stock_code,
+    SZSE_ANNOUNCEMENT_HOST, hk_period_evidence, szse_announcement_index, szse_stock_code,
 )
 
 
@@ -118,9 +119,46 @@ class ResearchBudget:
         raise last_error
 
 
+def _previous_background(block: Any, code: str, org_id: str, now: datetime, end: datetime) -> dict | None:
+    """Reuse only a same-day, issuer-bound historical PDF on transient lookup failure."""
+    if not isinstance(block, Mapping) or block.get("evidence_type") != "historical_context_only":
+        return None
+    start = (now - timedelta(days=_BACKGROUND_DAYS)).date()
+    try:
+        query = block["query"]
+        if (query["symbol"], query["org_id"], query["from"], query["to"]) != (
+                code, org_id, start.isoformat(), end.date().isoformat()):
+            return None
+        item = block["items"][0]
+        if not has_announcement_excerpt(item) or item.get("body_status") or item["source"] != "cninfo":
+            return None
+        stamp = datetime.fromisoformat(item["fetched_at"])
+        published = datetime.fromisoformat(item["published_date"])
+        if (not stamp.tzinfo or not published.tzinfo or stamp > now or stamp.astimezone(now.tzinfo).date() != now.date()
+                or not start <= published.astimezone(now.tzinfo).date() <= end.date()):
+            return None
+        url = urlparse(item["url"])
+        if (url.hostname != "www.cninfo.com.cn" or url.path != "/new/disclosure/detail"
+                or parse_qs(url.query).get("orgId") != [org_id]
+                or announcement_document_url(item["url"], code, item["published_date"]) != item["document_source"]
+                or not re.fullmatch(r"[a-f0-9]{64}", item["document_sha256"])):
+            return None
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return None
+    return {"status": "partial", "evidence_type": "historical_context_only", "content_reviewed": False,
+            "query": query, "items": [item], "body_excerpt_count": 1, "reused_from_previous_scan": True}
+
+
 class ScanResearchCollector:
-    def __init__(self, timeout_seconds: float = 30.0) -> None:
+    def __init__(self, timeout_seconds: float = 30.0, *, previous_scan: Mapping | None = None) -> None:
         self.timeout_seconds = timeout_seconds
+        rows = (previous_scan or {}).get("candidates")
+        self._background = {
+            row["code"]: row["research_evidence"].get("historical_announcements")
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, Mapping) and isinstance(row.get("code"), str)
+            and isinstance(row.get("research_evidence"), Mapping)
+        }
         self._cache: dict[str, tuple[float, str, Any]] = {}
 
     def __call__(self, candidate: Mapping[str, Any]) -> dict:
@@ -182,6 +220,14 @@ class ScanResearchCollector:
                     code, financial_only=True, call_runner=lambda callback, endpoint:
                     cached_call(budget, callback, f"yfinance:{endpoint}:{code}")
                 )
+                if not (bundle.get("earnings", {}).get("financial_report") or {}).get("report_date"):
+                    try:
+                        dated = cached_call(budget, lambda: hk_period_evidence(code, now),
+                                            f"akshare:hk_period:{code}:{now.date()}",
+                                            cache_validator=bool, reserve_for_fallback=False)
+                        bundle.update(dated)
+                    except ResearchCallError as exc:
+                        errors.append(f"hk_period:{exc.error_class}")
             else:
                 from data_provider.fundamental_adapter import AkshareFundamentalAdapter
                 def adapter_call(fn: Callable[..., Any], kwargs: dict, validator=None) -> Any:
@@ -393,7 +439,12 @@ class ScanResearchCollector:
                 errors.append(f"{section}:invalid_identity_source_or_date")
         except Exception as exc:
             section = "historical_announcements" if background else "announcements"
-            errors.append(f"{section}:{getattr(exc, 'error_class', type(exc).__name__)}")
+            reason = getattr(exc, "error_class", type(exc).__name__)
+            errors.append(f"{section}:{reason}")
+            if background and reason in {"TimeoutError", "ConnectionError", "ReadTimeout", "BudgetExhausted"}:
+                prior = _previous_background(self._background.get(code), code, org_id, now, previous_end)
+                if prior:
+                    background["historical_announcements"] = prior
 
         news = {"status": "unavailable", "evidence_type": "news_search_not_verified_exchange_announcements",
                 "items": []}

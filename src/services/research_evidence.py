@@ -240,6 +240,60 @@ def szse_announcement_index(code: str, now: datetime, max_age_days: int) -> dict
             "has_more": total > len(rows), "coverage": "latest_page_sample"}}
 
 
+def hk_period_evidence(code: str, now: datetime) -> dict:
+    """Join the latest HK indicators and cash flow only on the same issuer and period."""
+    import akshare as ak
+
+    if not re.fullmatch(r"HK[0-9]{5}", code):
+        return {}
+    symbol = code[2:]
+    frame = ak.stock_financial_hk_analysis_indicator_em(symbol=symbol, indicator="报告期")
+    if frame is None or frame.empty:
+        return {}
+    rows = frame[(frame["SECUCODE"] == symbol + ".HK") & (frame["SECURITY_CODE"] == symbol)]
+    dates = pd.to_datetime(rows["REPORT_DATE"], errors="coerce")
+    latest = dates[dates.dt.date <= now.date()].max()
+    matched = rows[dates == latest]
+    if len(matched) != 1:
+        return {}
+    row = matched.iloc[0]
+    org = str(row["ORG_CODE"])
+    start = pd.to_datetime(row["START_DATE"], errors="coerce")
+    currency = {"人民币": "CNY", "港元": "HKD", "美元": "USD", "CNY": "CNY", "HKD": "HKD",
+                "USD": "USD"}.get(row["CURRENCY"])
+    if (not org.isdigit() or not currency or pd.isna(start) or start >= latest
+            or row["DATE_TYPE_CODE"] not in {"001", "002"}):
+        return {}
+    cash = ak.stock_financial_hk_report_em(symbol=symbol, indicator="现金流量表", period="报告期")
+    matches = cash[(cash["证券代码"] == symbol + ".HK") & (cash["股票代码"] == symbol)
+                   & (cash["机构代码"].astype(str) == org) & (cash["报告期类型代码"] == row["DATE_TYPE_CODE"])
+                   & (pd.to_datetime(cash["报告期"], errors="coerce") == latest)
+                   & (pd.to_datetime(cash["START_DATE"], errors="coerce") == start)
+                   & (cash["项目代码"] == "003999") & (cash["项目名称"] == "经营业务现金净额")]
+    if len(matches) != 1:
+        return {}
+    # Percentages here are already in percentage points, never fractions.
+    amounts = {"revenue": row["OPERATE_INCOME"], "net_profit_parent": row["HOLDER_PROFIT"],
+               "operating_cash_flow": matches.iloc[0]["金额"], "roe": row["ROE_AVG"]}
+    growth = {"revenue_yoy": row["OPERATE_INCOME_YOY"], "net_profit_yoy": row["HOLDER_PROFIT_YOY"]}
+    if not all(pd.api.types.is_number(v) and not isinstance(v, bool) and math.isfinite(v)
+               for v in (*amounts.values(), *growth.values())):
+        return {}
+    margin = row.get("GROSS_PROFIT_RATIO")
+    if pd.api.types.is_number(margin) and not isinstance(margin, bool) and math.isfinite(margin):
+        growth["gross_margin"] = float(margin)
+    day = latest.date().isoformat()
+    basis = "annual_statement" if row["DATE_TYPE_CODE"] == "001" else "interim_statement"
+    report = {key: float(value) for key, value in amounts.items()}
+    report.update(currency=currency, report_date=day, period_start=start.date().isoformat(),
+                  period_basis=dict.fromkeys(amounts, basis), field_periods=dict.fromkeys(amounts, day))
+    return {"earnings": {"financial_report": report},
+            "growth": {**{key: float(value) for key, value in growth.items()}, "roe": report["roe"],
+                       "field_periods": dict.fromkeys((*growth, "roe"), day)},
+            "source_chain": ["akshare:stock_financial_hk_analysis_indicator_em",
+                             "akshare:stock_financial_hk_report_em"]}
+
+
 def recent_valuation(frame: Any, now: datetime, max_age_days: int, fields: dict[str, str]) -> dict:
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return {}
@@ -404,7 +458,8 @@ def announcement_excerpt(url: str, code: str, name: str) -> dict:
         # A labelled issuer header is also unambiguous when its code omits
         # leading zeroes; never admit an arbitrary number in body prose.
         labelled_code = re.compile(
-            rf"(?:^|[\n(（])\s*(?:股份|股票)\s*代[號号码碼]\s*[:：]?\s*0*{short_code}(?![A-Za-z0-9.])"
+            rf"(?m)^[ \t]*\(?[ \t]*(?:股份|股票)[ \t]*代[號号码碼][ \t]*:?[ \t]*"
+            rf"0{{0,{5 - len(short_code)}}}{short_code}(?:\.HK)?(?![A-Za-z0-9.])", re.IGNORECASE
         )
         identity_present = identity_present or bool(labelled_code.search(
             unicodedata.normalize("NFKC", text[:1600])))
