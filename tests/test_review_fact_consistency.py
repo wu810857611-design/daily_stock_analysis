@@ -610,3 +610,47 @@ def test_momentum_retry_points_to_ratio_instead_of_daily_snapshot():
     exc = ReviewResponseError("response_numeric_fact_mismatch", numeric_errors={"000026": errors})
     feedback = _review_retry_feedback(exc, [candidate])
     assert feedback["numeric_errors"]["000026"] == [{"field": "momentum20", "expected_ratio": 0.22706422}]
+
+
+def test_hk_intraday_wire_binds_one_issuer_to_one_historical_move():
+    item = {"published_date": "2026-12-14", "published_at": "2026-12-14T13:41:00+08:00",
+            "snippet": "截至发稿，小米集团-W(01810.HK)涨3.32%，舜宇光学科技(02382.HK)涨2.09%，高伟电子(01415.HK)涨1.89%。"}
+    candidate = {"code": "HK02382", "name": "舜宇光学科技", "change_pct": 2.73,
+                 "facts": {"snapshot_fetched_at": "2026-12-16T14:26:49+08:00"},
+                 "research_evidence": {"announcements_and_news": {"items": [item]}}}
+    claim = "索引2026-12-15两条公告；财联社12-14报道当日涨2.09%"
+
+    def errors(text):
+        return validate_review_facts({"facts": [text]}, candidate)
+
+    assert not errors(claim + "，今日涨2.73%")
+    for other in ("3.32", "1.89", "2.73"):
+        assert errors(claim.replace("2.09", other))
+    for before, after in (("涨", "跌"), ("当日", "今日"), ("12-14", "12-13"),
+                          ("报道", "收盘报道"), ("报道", ""), ("12-14", "")):
+        assert errors(claim.replace(before, after))
+    assert errors(claim + "，今日涨2.09%")
+    item["snippet"] = item["snippet"].replace("02382", "02383")
+    assert errors(claim)
+    item["snippet"] = "截至发稿，舜宇光学科技(02382.HK)涨2.09%，舜宇光学科技(02382.HK)涨2.19%。"
+    assert errors(claim)[0]["error"] == "unsupported_dated_claim"
+
+
+def test_reported_turnover_needs_matching_disclosure_and_cannot_override_snapshot():
+    item = {"published_date": "2026-12-15", "title": "大港股份002077龙虎榜数据(12-15)",
+            "snippet": "交易所2026年12月15日公布的交易公开信息显示，大港股份上榜。大港股份当日收报14.07元，涨跌幅10.01%，换手率10.26%，成交额8.12亿。"}
+    candidate = {"code": "002077", "name": "大港股份", "amount": 1410210000,
+                 "facts": {"snapshot_fetched_at": "2026-12-16T20:05:29+08:00"},
+                 "research_evidence": {"announcements_and_news": {"items": [item]}}}
+    claim = "东方财富Choice 2026-12-15报道龙虎榜：当日收14.07元、涨跌幅10.01%、换手10.26%、成交额8.12亿(新闻非公告)"
+
+    def errors(text):
+        return validate_review_facts({"facts": [text]}, candidate)
+
+    assert not errors(claim + "，今日成交额14.1021亿")
+    assert errors(claim + "，今日成交额8.12亿")
+    for before, after in (("12-15", "12-14"), ("8.12亿", "8.12万"), ("8.12亿", "14.1021亿"),
+                          ("当日", "今日"), ("当日", "当日其他公司"), ("2026-12-15", ""), ("8.12亿", "8.12亿港元")):
+        assert errors(claim.replace(before, after))
+    item["title"] = item["title"].replace("002077", "002078")
+    assert errors(claim)

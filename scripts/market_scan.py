@@ -142,7 +142,8 @@ historical_announcements 仅作历史背景，引用时标明披露日期，不�
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。
 20日和60日区间涨跌幅按 momentum20、momentum60 的小数值乘100后表示为百分比，不得写入日涨跌幅。
-今日涨跌幅使用契约change_pct；若引用历史新闻涨跌幅，须写明对应日期和新闻来源，以发行人对应的报道原值为准。
+今日涨跌幅使用契约change_pct。历史新闻涨跌幅和龙虎榜成交额须单列日期、来源和该股原值，盘中涨幅不得当作收盘涨幅。
+财务数据按 field_periods 和 period_basis 区分年报、季报和滚动口径。近期公告查询为空只能说明该来源未返回记录。
 历史公告或其他来源的估值与当前numeric_fact_contract冲突时，不得用历史数字覆盖快照，
 也不得将两者当作同一口径。当前输出结构不能安全并列这些数字时，应保留来源、日期、
 估值偏高等实质风险，定性说明差异并判watch/reject，不能为通过而删除风险或改名绕过校验。
@@ -1462,7 +1463,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         history_loader=default_history_loader,
         qwen_reviewer=build_litellm_reviewer("qwen"),
         deepseek_reviewer=build_litellm_reviewer("deepseek"),
-        research_evidence_loader=ScanResearchCollector(config.research_symbol_timeout_seconds),
+        research_evidence_loader=ScanResearchCollector(
+            config.research_symbol_timeout_seconds, previous_scan=_read_previous(args.state_dir / "latest.json"),
+        ),
         config=config,
     )
 

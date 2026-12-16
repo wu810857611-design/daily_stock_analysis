@@ -122,7 +122,8 @@ def test_hk_real_pdf_headers_accept_zero_omitted_standalone_code(monkeypatch, co
 
 @pytest.mark.parametrize("numeric_text", [
     "截至2026年10月20日收入1093萬元", "Revenue 1093", "1093.25", "11093", "10930", "101093",
-    "股份代號：1093.25", "報告提及其他公司股份代號：1093", "股份代號：10930",
+    "股份代號：1093.25", "股份代號：1093.HKX", "股份代號：1093.HK.5", "股份代號：1093.US",
+    "股價1093.HK", "其他公司（股份代號：1093.HK）", "報告提及其他公司股份代號：1093", "股份代號：10930",
 ])
 def test_hk_short_code_does_not_match_prose_prices_or_other_codes(monkeypatch, numeric_text):
     from types import SimpleNamespace
@@ -135,7 +136,8 @@ def test_hk_short_code_does_not_match_prose_prices_or_other_codes(monkeypatch, n
         announcement_excerpt("https://static.cninfo.com.cn/a.pdf", "HK01093", "石药集团")
 
 
-@pytest.mark.parametrize("header", ["（股份代號：2331）", "股票代码：２３３１", "股份代號: 02331"])
+@pytest.mark.parametrize("header", ["（股份代號：2331）", "股票代码：２３３１", "股份代號: 02331",
+                                    "（股份代號：2331.HK）", "股票代码：２３３１．ｈｋ"])
 def test_hk_labelled_header_accepts_exact_unpadded_issuer_code(monkeypatch, header):
     from types import SimpleNamespace
     monkeypatch.setattr("requests.get", lambda *args, **kwargs: Response(b"%PDF fixture"))

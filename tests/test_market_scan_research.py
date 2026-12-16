@@ -58,6 +58,8 @@ def configured(monkeypatch):
         news_max_age_days=3, enable_fundamental_pipeline=True,
     ))
     monkeypatch.setattr(ak, "stock_financial_abstract", financial)
+    monkeypatch.setattr(ak, "stock_financial_hk_analysis_indicator_em", lambda **kwargs: pd.DataFrame())
+    monkeypatch.setattr(ak, "stock_financial_hk_report_em", lambda **kwargs: pd.DataFrame())
     monkeypatch.setattr(ak, "stock_financial_analysis_indicator", financial)
     # Optional fallback; the adapter also supports releases without this entry point.
     monkeypatch.setattr(ak, "stock_financial_abstract_ths", lambda **kwargs: pd.DataFrame(), raising=False)
@@ -1067,3 +1069,95 @@ def test_verified_empty_index_separates_older_context_from_current_coverage(conf
             error.startswith("historical_announcements:") for error in evidence["errors"])
     else:
         assert older["status"] == "invalid_payload" and not older["items"]
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_code", "wrong_org", "wrong_period", "wrong_start",
+                                  "future", "duplicate", "invalid_currency", "nonfinite"])
+def test_hk_interim_fallback_requires_same_issuer_and_period(configured, monkeypatch, case):
+    from src.services.research_evidence import hk_period_evidence
+
+    ak, _ = configured
+    indicator = dict(SECUCODE="02382.HK", SECURITY_CODE="02382", ORG_CODE="10080016", DATE_TYPE_CODE="002",
+                     START_DATE="2026-01-01", REPORT_DATE="2026-06-30", CURRENCY="人民币",
+                     OPERATE_INCOME=100, HOLDER_PROFIT=20, ROE_AVG=6, GROSS_PROFIT_RATIO=19.2,
+                     OPERATE_INCOME_YOY=11.4, HOLDER_PROFIT_YOY=9.8)
+    cash = {"证券代码": "02382.HK", "股票代码": "02382", "机构代码": "10080016", "报告期类型代码": "002",
+            "报告期": "2026-06-30", "START_DATE": "2026-01-01", "项目代码": "003999", "项目名称": "经营业务现金净额", "金额": 30}
+    cash.update({"wrong_code": {"股票代码": "02383"}, "wrong_org": {"机构代码": "888"},
+                 "wrong_period": {"报告期": "2025-12-31"}, "wrong_start": {"START_DATE": "2026-03-01"},
+                 "nonfinite": {"金额": float("inf")}}.get(case, {}))
+    if case == "invalid_currency":
+        indicator["CURRENCY"] = "unknown"
+    monkeypatch.setattr(ak, "stock_financial_hk_analysis_indicator_em", lambda **kw: pd.DataFrame([indicator]))
+    monkeypatch.setattr(ak, "stock_financial_hk_report_em",
+                        lambda **kw: pd.DataFrame([cash] * (2 if case == "duplicate" else 1)))
+    now = datetime(2026, 6 if case == "future" else 12, 16, tzinfo=ZoneInfo("Asia/Shanghai"))
+    evidence = hk_period_evidence("HK02382", now)
+    if case != "valid":
+        assert not evidence
+        return
+    report = evidence["earnings"]["financial_report"]
+    assert report["report_date"] == "2026-06-30" and report["net_profit_parent"] == 20
+    assert report["currency"] == "CNY" and report["operating_cash_flow"] == 30
+    assert report["period_basis"]["revenue"] == "interim_statement"
+    assert evidence["growth"]["revenue_yoy"] == 11.4 and evidence["growth"]["gross_margin"] == 19.2
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_hk_missing_statement_uses_verified_period_or_preserves_ttm(configured, monkeypatch, recover):
+    ticker = SimpleNamespace(get_info=lambda: {"totalRevenue": 123, "netIncomeToCommon": 25},
+                             quarterly_income_stmt=pd.DataFrame(), quarterly_cashflow=pd.DataFrame())
+    monkeypatch.setattr("yfinance.Ticker", lambda code: ticker)
+    def fallback(code, now):
+        assert code == "HK00700"
+        if not recover:
+            raise TimeoutError()
+        return {"earnings": {"financial_report": {"report_date": "2025-06-30", "revenue": 80}},
+                "growth": {"revenue_yoy": 12}, "source_chain": ["dated_fixture"]}
+    monkeypatch.setattr("src.services.market_scan_research.hk_period_evidence", fallback)
+    data = ScanResearchCollector(4)({"code": "HK00700", "name": "腾讯控股", "pe": 10, "pb": 2})
+    report = data["fundamentals"]["data"]["earnings"]["data"]["financial_report"]
+    if recover:
+        assert report["report_date"] == "2025-06-30" and report["revenue"] == 80
+    else:
+        assert report["report_date"] is None and report["revenue"] == 123
+        assert "financial_report.report_date" in data["missing_fields"] and "hk_period:TimeoutError" in data["errors"]
+
+
+def test_timeout_reuses_only_same_day_verified_background(configured, monkeypatch):
+    from src.config import get_config
+    from src.services.market_scan_research import _previous_background
+
+    config = get_config()
+    config.enable_fundamental_pipeline = False
+    config.fundamental_stage_timeout_seconds = 3
+    config.fundamental_fetch_timeout_seconds = 1
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    end = now - timedelta(days=4)
+    day = end.date().isoformat()
+    code = CANDIDATE["code"]
+    query = {"symbol": code, "org_id": "fixture", "from": (now - timedelta(days=14)).date().isoformat(), "to": day}
+    item = {"title": "历史公告", "published_date": end.isoformat(), "source": "cninfo",
+            "url": f"https://www.cninfo.com.cn/new/disclosure/detail?stockCode={code}&announcementId=123&orgId=fixture&announcementTime={day}",
+            "document_source": f"https://static.cninfo.com.cn/finalpage/{day}/123.PDF",
+            "document_sha256": "a" * 64, "fetched_at": now.isoformat(),
+            "body_excerpt_available": True, "excerpt": "历史公告摘录", "content_reviewed": False}
+    block = {"evidence_type": "historical_context_only", "query": query, "items": [item]}
+    previous = {"candidates": [{"code": code, "research_evidence": {"historical_announcements": block}}]}
+
+    def index(code, org_id, end, days):
+        if days == 3:
+            return {"rows": [], "query": {"total_announcements": 0, "has_more": False}}
+        raise TimeoutError("historical index")
+
+    monkeypatch.setattr("src.services.market_scan_research.cninfo_announcement_index", index)
+    evidence = ScanResearchCollector(6, previous_scan=previous)(CANDIDATE)
+    assert "historical_announcements:TimeoutError" in evidence["errors"]
+    assert evidence["historical_announcements"]["reused_from_previous_scan"]
+    assert evidence["announcements"]["status"] == "no_results" and "announcement_body" in evidence["missing_fields"]
+    for invalid in ({"url": item["url"].replace(code, "600001")}, {"source": "news"}, {"document_sha256": ""},
+                    {"document_source": "https://example.org/a.pdf"}, {"published_date": now.isoformat()},
+                    {"fetched_at": (now - timedelta(days=1)).isoformat()}, {"fetched_at": (now + timedelta(hours=1)).isoformat()}):
+        assert _previous_background({**block, "items": [{**item, **invalid}]}, code, "fixture", now, end) is None
+    assert _previous_background(block, code, "wrong", now, end) is None
