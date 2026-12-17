@@ -316,9 +316,11 @@ class ScanResearchCollector:
             source = "cninfo"
             if shenzhen:
                 exchange_key = f"szse:announcements:{code}:{now.date()}"
+                # Bound the exchange attempt even on a stalled socket. Leave
+                # two thirds for the independent issuer, index and PDF path.
                 exchange_budget = ResearchBudget(
-                    max(0, budget.deadline - time.monotonic()) * 2 / 3, code, "announcements", events,
-                    retry_max=1, request_timeout=min(7.5, config.fundamental_fetch_timeout_seconds),
+                    max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
+                    retry_max=1, request_timeout=config.fundamental_fetch_timeout_seconds,
                 )
                 try:
                     exchange_index = cached_call(exchange_budget, lambda: szse_announcement_index(
@@ -411,6 +413,14 @@ class ScanResearchCollector:
                 if date_only:
                     item["publication_precision"] = "date"
                 items.append(item)
+            # Prefer an implementation result over routine meeting minutes
+            # when the one-document budget cannot cover the whole index.
+            if not background and items and re.search(r"(?:董事会|监事会).*决议", items[0]["title"]):
+                for position, row in enumerate(items[1:3], 1):
+                    if (row["published_date"][:10] == items[0]["published_date"][:10]
+                            and re.search(r"回购.*(?:实施结果|实施完成|完成公告)", row["title"])):
+                        items.insert(0, items.pop(position))
+                        break
             announcements.update(status="partial" if items else "no_results", items=items[:3])
             # At most one document per candidate; preserve an index if its
             # body is inaccessible, and never claim an excerpt is full review.

@@ -24,13 +24,14 @@ _SCALAR = re.compile(
 _RANGE = re.compile(
     rf"(?:价格(?:区间|范围)?|(?:回购|购回|成交)价(?:格)?(?:区间|范围)?|每股(?:价格?)?"
     rf"|以(?={_NUMBER}[^,。]{{0,48}}?(?:回购|购回)))"
-    rf"\s*(?:约为|介于|为|在|从|约|[:=])?\s*\(?\s*(?P<low>{_NUMBER})\s*(?P<low_unit>{_PRICE_UNIT})?"
-    rf"\s*[-–—~～至到]\s*(?P<high>{_NUMBER})\s*(?P<high_unit>{_PRICE_UNIT})?", re.I,
+    rf"\s*(?:约为|介于|为|在|从|约|[:=])?\s*\(?\s*(?P<low>{_NUMBER})\s*(?P<low_unit>{_PRICE_UNIT})?(?:/股)?"
+    rf"\s*[-–—~～至到]\s*(?P<high>{_NUMBER})\s*(?P<high_unit>{_PRICE_UNIT})?(?:/股)?", re.I,
 )
 _DATE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]?|(\d{4})-(\d{2})-(\d{2})")
 _SHARES = re.compile(rf"(?:回购|购回)(?:了|股份|股票|公司股份)?\s*({_NUMBER})\s*([万亿]?)股")
 _COST = re.compile(rf"(?:斥资|耗资|(?:回购)?总(?:代价|金额)|回购金额)\s*(?:为|达)?\s*({_NUMBER})\s*([万亿]?)\s*({_CCY})", re.I)
 _BUYBACK = re.compile(r"回购|购回")
+_COMPLETION = re.compile(r"(?:完成|实施完毕)(?:股份|股票)?回购|回购[^。；]{0,24}(?:实施结果|实施完成|完成公告|实施完毕)")
 _CUMULATIVE = re.compile(r"(?:截至|截止至?)(?=\s*\d)|累计")
 _PLANNED = re.compile(r"(?:拟|计划|建议|假设|预计|打算|考虑)(?:以.{0,24}?)?(?:回购|购回)|(?:回购|购回)(?:授权|计划|方案|预案)")
 # Separate a later plan from an already reported fill in the same sentence.
@@ -234,6 +235,10 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
     for official, text, published in _evidence_rows(candidate):
         if not _BUYBACK.search(text):
             continue
+        # A completion disclosure covers the whole programme. Its publication
+        # date must never stand in for the date of a single execution.
+        if _COMPLETION.search(text):
+            continue
         if official and str(candidate.get("code", "")).startswith("HK"):
             for day, average in _hk_disclosed_averages(text, published):
                 observations[day, "HKD"]["average", True].add(average)
@@ -277,14 +282,27 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
     return rows
 
 
-def review_buyback_excerpt(excerpt: str) -> str:
+def review_buyback_excerpt(excerpt: str, *, title: str = "") -> str:
     """Keep dated events while removing prices outside the daily review contract."""
+    def mask(body: str) -> str:
+        return _SCALAR.sub(lambda price: price[0].replace(price["value"], "〔累计价〕", 1),
+                           _RANGE.sub("价格区间〔累计价〕", body))
+
     def redact(paragraph: re.Match) -> str:
         body = paragraph[0]
         if not _BUYBACK.search(_normalize(body).replace("\n", "")):
             return body
-        return _SCALAR.sub(lambda price: price[0].replace(price["value"], "〔累计价〕", 1),
-                           _RANGE.sub("价格区间〔累计价〕", body))
+        return mask(body)
+
+    if _COMPLETION.search(_normalize(title + "\n" + excerpt).replace("\n", "")):
+        # Limit masking to repurchase clauses. Unrelated trading prices and
+        # the original evidence must remain available for risk assessment.
+        return re.sub(r"[^。！？；]+", lambda m: (
+            mask(m[0]) if not _OTHER_PRICE.search(m[0]) and
+            (_BUYBACK.search(m[0]) or _FOLLOWUP.match(m[0].strip()) or
+             re.match(r"\s*(?:其中)?(?:最[高低]成交价|成交价区间)", m[0]))
+            else m[0]
+        ), excerpt)
 
     # Supplied PDF paragraphs can wrap midword or midlabel. Leave other
     # sentences and the original archived disclosure untouched.
@@ -327,9 +345,14 @@ def buyback_price_errors(text: str, field: str, records: list[dict], as_of: str 
             expected = source.get(role)
             price = _price(literal)
             observed = float(price) if price is not None else None
-            if (expected is not None and price is not None and math.isclose(
-                    expected, observed, rel_tol=0, abs_tol=0.5 * 10.0 ** price.as_tuple().exponent + 1e-12)):
-                continue
+            # Coarse rounding must not turn an execution limit into a different
+            # price (e.g. 17.80 into 18). Derived averages allow display rounding.
+            if expected is not None and price is not None:
+                precision = price.as_tuple().exponent
+                if role in ("low", "high"):
+                    precision = min(precision, -2)
+                if math.isclose(expected, observed, rel_tol=0, abs_tol=0.5 * 10.0 ** precision + 1e-12):
+                    continue
             errors.append({
                 "field": "buyback_" + role, "text_field": field, "claim": match[0],
                 "error": "buyback_price_mismatch" if expected is not None else "unsupported_buyback_price",

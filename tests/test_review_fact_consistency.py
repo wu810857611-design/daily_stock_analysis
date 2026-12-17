@@ -654,3 +654,34 @@ def test_reported_turnover_needs_matching_disclosure_and_cannot_override_snapsho
         assert errors(claim.replace(before, after))
     item["title"] = item["title"].replace("002077", "002078")
     assert errors(claim)
+
+
+@pytest.mark.parametrize("lead", [
+    "2026-12-16东方财富Choice数据龙虎榜报道：当日",
+    "12月16日龙虎榜显示该股", "昨日龙虎榜显示", "2026年12月16日新闻检索显示当日",
+    "新闻检索显示12月16日该股涨停、炸板、再涨停，",
+])
+def test_session_amount_stays_bound_to_one_report(lead):
+    item = {"published_date": "2026-12-16", "title": "青山纸业600103龙虎榜数据12-16",
+            "snippet": "交易所2026年12月16日公布的交易公开信息显示，青山纸业当日收报3.5元，成交额12.33亿。"}
+    stock = {"code": "600103", "name": "青山纸业", "amount": 1181150000,
+             "facts": {"snapshot_fetched_at": "2026-12-17T10:26:40+08:00"},
+             "research_evidence": {"announcements_and_news": {"items": [item]}}}
+    claim = lead + "收报3.5元、涨跌幅10.06%、换手率16.39%、成交额12.33亿"
+
+    def errors(text):
+        return validate_review_facts({"facts": [text]}, stock)
+
+    assert not errors(claim + "，今日成交额11.8115亿")
+    assert errors(claim.replace("12.33", "11.8115"))
+    assert errors(claim.replace("成交额", "其他公司成交额"))
+    assert errors(claim + "，今日成交额12.33亿")
+    assert errors("天奇股份002009 " + claim)
+    assert errors("其他公司" + claim)
+    assert errors("龙虎榜显示成交额12.33亿")
+    assert errors("12月15日龙虎榜显示成交额12.33亿")
+    assert errors("昨日龙虎榜显示成交额12.33亿港元")
+    stock["facts"]["snapshot_fetched_at"] = "2026-12-18"
+    assert errors("昨日龙虎榜显示成交额12.33亿")
+    item["title"] = item["title"].replace("600103", "600104")
+    assert errors(claim)

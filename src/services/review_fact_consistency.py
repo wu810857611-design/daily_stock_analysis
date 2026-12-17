@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping
 
 from src.services.market_scan_research import has_announcement_excerpt
@@ -235,7 +235,7 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
 
 
 def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: str, *,
-                  same_day: bool = False) -> set[float] | None:
+                  same_day: bool = False, code: str = "") -> set[float] | None:
     """None denotes a snapshot claim; a dated claim needs one unambiguous source value."""
     if field not in {"pe", "amount", "change_pct"}:
         return None
@@ -244,10 +244,32 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
         scope = re.search(r"(\d{4}-\d{2}-\d{2})(?:公司发布[^，；]{0,18}|异常波动)?公告"
                           r"[^。！？]{0,85}动态$", clause)
     elif field == "amount":
-        scope = re.search(r"(?<![\d-])((?:\d{4}-)?\d{1,2}[-月]\d{1,2})日?"
-                          r"(?:(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|涨停|收报|收盘)[^。；;]{0,48}"
-                          r"|报道龙虎榜[：:]\s*当日(?:收(?:报)?\d+(?:\.\d+)?元[、，,])?"
-                          r"(?:(?:涨跌幅|换手率?)[+-]?\d+(?:\.\d+)?[%％][、，,]){0,2})$", clause)
+        # Only bind a historical session to the issuer's own trading summary.
+        # Constrain intervening labels so a different subject or a new snapshot
+        # cannot inherit an earlier date.
+        scope = re.search(
+            r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2}日?|昨日)"
+            r"(?:因[^。；、，,]{1,16}[上登]龙虎榜|[上登]龙虎榜|报道龙虎榜|"
+            r"(?:东方财富(?:Choice数据)?)?(?:龙虎榜(?:报道|显示)?|新闻(?:检索)?显示|新闻称)|"
+            r"(?=(?:该股)?(?:涨停|收报|收盘)))"
+            r"[：:]?\s*(?:该股)?[，,]?(?:当日)?"
+            r"(?:(?:涨停|炸板|再涨停|收(?:报|盘)?\d+(?:\.\d+)?元|"
+            r"(?:涨跌幅|涨幅|换手率?)[+-]?\d+(?:\.\d+)?[%％])[、，,](?:当日)?){0,7}$",
+            clause,
+        )
+        if not scope:
+            return None
+        attribution = re.split(r"[；;]", clause)[-1]
+        if (re.search(r"其他公司|同行|同业|板块|市场整体", attribution)
+                or re.search(r"今日|当前|最新|快照", scope[0])
+                or any(t != code for t in re.findall(r"(?<![\d.])\d{6}(?!\d)", attribution))):
+            return set()
+        if scope[1] == "昨日":
+            try:
+                day = date.fromisoformat(cutoff) - timedelta(days=1)
+            except (ValueError, OverflowError):
+                return set()
+            return records.get(("amount", day), set())
     else:
         date_label = r"(?<![\d-])((?:\d{4}[-年])?\d{1,2}[-月]\d{1,2})"
         scope = re.search(date_label + r"日?$", clause)
@@ -258,7 +280,7 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
         return None
     if field == "amount" and re.search(r"成交额|\d{1,2}[-月]\d{1,2}|次日|翌日|昨日", clause[scope.end(1):]):
         return set()
-    token = scope[1].replace("年", "-").replace("月", "-")
+    token = scope[1].removesuffix("日").replace("年", "-").replace("月", "-")
     parts = tuple(int(part) for part in token.split("-"))
     if field == "change_pct":
         try:
@@ -361,6 +383,7 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                 value = float(literal.replace(",", ""))
                 sourced = _dated_values(
                     field, text[context_start:match.start()], dated, cutoff, text[match.end():match.end() + 52],
+                    code=str(candidate.get("code") or ""),
                     same_day=field == "change_pct" and match.group("label").startswith("当日"),
                 )
                 if sourced is not None and len(sourced) != 1:
