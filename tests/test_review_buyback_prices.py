@@ -287,3 +287,30 @@ def test_buyback_mismatch_retries_only_affected_channel_and_preserves_dual_gate(
         assert selected["deepseek_review"]["numeric_consistency"]["status"] == "checked"
     else:
         assert selected["eligible_for_intraday_review"] is False
+
+
+def test_completed_buyback_range_is_not_a_trade_on_the_publication_day():
+    item = {"title": "网宿科技已完成回购1882万股，金额3亿元", "published_date": "2026-12-15",
+            "snippet": "12月15日，网宿科技（300017）已完成股份回购。此次回购价格区间在14.67元/股至17.8元/股。"
+                       "二级市场股价区间18至19元。"}
+    stock = {**candidate([item]), "code": "300017", "name": "网宿科技",
+             "facts": {"announcements_and_news": {"items": [item]}}}
+    sent = _review_input(stock)
+    for parent in ("facts", "research_evidence"):
+        news = sent[parent]["announcements_and_news"]["items"][0]
+        assert "14.67" not in news["snippet"] and "17.8" not in news["snippet"]
+        assert "已完成股份回购" in news["snippet"] and "18至19元" in news["snippet"]
+    assert "14.67" in item["snippet"]
+    assert "buyback_prices" not in sent["numeric_fact_contract"]
+    assert len(check(stock, "12月15日回购价区间14.67至17.8CNY")) == 2
+    assert not check(stock, "12月15日报道公司已完成回购，具体单日价格缺乏证据。")
+
+
+def test_daily_per_share_range_is_checked_without_losing_currency_or_endpoints():
+    pdf = {"title": "股份回购", "published_date": "2026-12-15", "body_excerpt_available": True,
+           "excerpt": "12月15日，公司回购价格区间在14.67元/股至17.8元/股。"}
+    stock = {**candidate(announcements=[pdf]), "code": "300017", "name": "网宿科技"}
+    assert not check(stock, "12月15日回购价格区间14.67至17.8CNY")
+    for wrong in ("14.66元/股至17.8元/股", "14.67至18元", "14.67至17.8港元", "17.8至14.67元"):
+        assert check(stock, "12月15日回购价格区间" + wrong)
+    assert check(stock, "12月14日回购价格区间14.67至17.8元")

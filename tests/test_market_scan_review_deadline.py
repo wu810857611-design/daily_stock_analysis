@@ -345,3 +345,25 @@ def test_shape_retry_uses_expected_codes_without_echoing_invalid_model_output(mo
     assert requests[1]["retry_feedback"] == {"error_code": failure, "expected_codes": ["600001", "600002"]}
     assert "UNTRUSTED_MODEL_CODE" not in json.dumps(requests[1])
     assert not multiprocessing.active_children()
+
+
+def test_qwen_single_array_envelope_goes_through_real_worker_and_checks(monkeypatch):
+    def completion(**kwargs):
+        data = json.loads(kwargs["messages"][1]["content"])
+        assert "reviews" in data["output_format"]
+        rows = [{"code": c["code"], "verdict": "reject", "hard_risk": True, "confidence": 0.9,
+                 "entry_timing_only": False, "watch_reason_code": "hard_risk",
+                 "risks": ["重大风险"], "invalidators": [], "thesis": "拒绝", "view": "拒绝",
+                 "facts": [], "inferences": [], "numeric_facts": c["numeric_fact_contract"]["values"]}
+                for c in data["candidates"]]
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(rows)}}]}
+
+    configure(monkeypatch, completion, request_timeout=1.5)
+    monkeypatch.setenv("MARKET_SCAN_QWEN_MODEL", "offline-primary")
+    monkeypatch.setenv("LLM_DASHSCOPE_API_KEY", "offline-test")
+    reviewer = market_scan.build_litellm_reviewer("qwen")
+    reviews = reviewer([{"code": "600103", "price": 3.5}, {"code": "002009", "price": 17.42}])["reviews"]
+    assert [r["code"] for r in reviews] == ["600103", "002009"]
+    assert all(r["hard_risk"] and r["verdict"] == "reject" and r["risks"] == ["重大风险"] for r in reviews)
+    request, = reviewer.diagnostics["requests"]
+    assert "review_array_wrapped" in [p["phase"] for p in request["execution"]["phases"]]

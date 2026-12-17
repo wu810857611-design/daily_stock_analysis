@@ -180,10 +180,11 @@ material_fundamental_or_event_risk、hard_risk、other 中选择。只有当唯�
 流动性或重大数据质量问题必须 reject 且 hard_risk=true；一般趋势、入场或风险收益不确定不得
 伪装成非关键数据缺失。
 
-输出严格 JSON，必须为每个输入代码且仅输出一条 review；`facts`、`inferences`、
+示例中的confidence须替换为实际0至1的数值，numeric_facts须替换为对应候选的完整values。
+只输出一个 JSON 对象，顶层唯一键为 reviews，禁止直接返回数组或字符串。必须为每个输入代码且仅输出一条 review；`facts`、`inferences`、
 `risks`、`invalidators` 各最多两条，`thesis` 和 `view` 各最多 120 个汉字：
-{"reviews":[{"code":"...","verdict":"pass|watch|reject","confidence":0到1,
-"hard_risk":false,"entry_timing_only":false,"numeric_facts":该候选numeric_fact_contract.values完整对象（包括已提供的pe/pb，nullable_missing_fields仅可省略或填null）,
+{"reviews":[{"code":"...","verdict":"pass|watch|reject","confidence":0.5,
+"hard_risk":false,"entry_timing_only":false,"numeric_facts":{},
 "watch_reason_code":"passed|non_critical_data_gap|trend_or_entry_uncertain|risk_reward_insufficient|material_fundamental_or_event_risk|hard_risk|other",
 "thesis":"一句话审慎观点","risks":["..."],
 "invalidators":["..."],"facts":["..."],"inferences":["..."],"view":"..."}]}。
@@ -300,24 +301,51 @@ class ReviewProviderError(RuntimeError):
         self.provider_error_type = provider_error_type
 
 
+def _unique_review_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads normally keeps the last value. A second verdict or price
+    # must not be able to replace an earlier risk or conflicting assertion.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ReviewResponseError("response_json_invalid")
+    return result
+
+
 def _json_object_from_text(text: str) -> Mapping[str, Any]:
     cleaned = str(text or "").strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
         cleaned = fenced.group(1).strip()
     try:
-        payload = json.loads(cleaned)
+        payload = json.loads(cleaned, object_pairs_hook=_unique_review_keys)
     except json.JSONDecodeError as exc:
+        if cleaned.startswith(("[", "{")):
+            raise ReviewResponseError("response_json_invalid") from exc
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start < 0 or end <= start:
             raise ReviewResponseError("response_json_missing") from exc
         try:
-            payload = json.loads(cleaned[start : end + 1])
+            payload = json.loads(cleaned[start : end + 1], object_pairs_hook=_unique_review_keys)
         except json.JSONDecodeError as nested_exc:
             raise ReviewResponseError("response_json_invalid") from nested_exc
+    if isinstance(payload, list) and payload and all(
+        isinstance(row, Mapping) and isinstance(row.get("code"), str)
+        and isinstance(row.get("numeric_facts"), Mapping)
+        and isinstance(row.get("hard_risk"), bool)
+        and isinstance(row.get("entry_timing_only"), bool)
+        and isinstance(row.get("watch_reason_code"), str)
+        and type(row.get("confidence")) in (int, float) and 0 <= row["confidence"] <= 1
+        and all(isinstance(row.get(key), str) for key in ("thesis", "view", "verdict"))
+        and all(isinstance(row.get(key), list) and all(isinstance(v, str) for v in row[key])
+                for key in ("facts", "risks", "invalidators", "inferences"))
+        for row in payload
+    ):
+        # Only repair the missing envelope. The same batch and numeric checks
+        # below must succeed before any row can be merged.
+        record_isolated_phase("review_array_wrapped")
+        return {"reviews": payload}
     if not isinstance(payload, Mapping):
-        raise ReviewResponseError("response_json_not_object")
+        raise ReviewResponseError("response_json_not_object", json_root_type=type(payload).__name__)
     return payload
 
 
@@ -397,6 +425,8 @@ def _review_retry_feedback(
         "error_code": exc.reason_code,
         "expected_codes": [str(item["code"]) for item in candidates],
     }
+    if exc.reason_code == "response_json_not_object":
+        feedback["required_root"] = '请把所有复核放在唯一顶层对象 {"reviews":[...]} 内，禁止裸数组、字符串或嵌套包装。'
     numeric_errors = exc.details.get("numeric_errors")
     if not isinstance(numeric_errors, Mapping):
         return feedback
@@ -487,18 +517,22 @@ def _isolated_review_request(callback: Callable[[], Mapping[str, Any]], timeout:
 def _review_input(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     evidence = {**candidate, "numeric_fact_contract": fact_contract(candidate)}
     for parent, key in (("research_evidence", "announcements"),
-                        ("research_evidence", "historical_announcements"), ("facts", "official_announcements")):
+                        ("research_evidence", "historical_announcements"), ("facts", "official_announcements"),
+                        ("research_evidence", "announcements_and_news"), ("facts", "announcements_and_news")):
         blocks = evidence.get(parent)
         if not isinstance(blocks, Mapping):
             continue
         block = blocks.get(key)
         if not isinstance(block, Mapping) or not isinstance(block.get("items"), list):
             continue
-        items = [
-            {**item, "excerpt": review_buyback_excerpt(item["excerpt"])}
-            if isinstance(item, Mapping) and isinstance(item.get("excerpt"), str) else item
-            for item in block["items"]
-        ]
+        items = []
+        for item in block["items"]:
+            if isinstance(item, Mapping):
+                item = dict(item)
+                for field in ("excerpt", "snippet", "title"):
+                    if isinstance(item.get(field), str):
+                        item[field] = review_buyback_excerpt(item[field], title=str(item.get("title") or ""))
+            items.append(item)
         evidence[parent] = {**blocks, key: {**block, "items": items}}
     return evidence
 
@@ -523,6 +557,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
         request_payload = {
             "task": "独立复核以下程序初筛候选；意见冲突会自动降级为观察。",
             "candidates": [_review_input(candidate) for candidate in candidates],
+            "output_format": '仅返回一个 JSON 对象 {"reviews":[...]}，reviews 数组内每个代码一条，禁止裸数组。',
         }
         if retry_feedback is not None:
             request_payload["retry_feedback"] = retry_feedback
@@ -609,7 +644,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
             )
         invalid_verdict_codes = sorted(
             str(item.get("code") or "") for item in reviews
-            if item.get("verdict") not in {"pass", "watch", "reject"}
+            if item.get("verdict") not in ("pass", "watch", "reject")
         )
         if invalid_verdict_codes:
             raise ReviewResponseError(

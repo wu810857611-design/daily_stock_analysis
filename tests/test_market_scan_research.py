@@ -1161,3 +1161,36 @@ def test_timeout_reuses_only_same_day_verified_background(configured, monkeypatc
                     {"fetched_at": (now - timedelta(days=1)).isoformat()}, {"fetched_at": (now + timedelta(hours=1)).isoformat()}):
         assert _previous_background({**block, "items": [{**item, **invalid}]}, code, "fixture", now, end) is None
     assert _previous_background(block, code, "wrong", now, end) is None
+
+
+@pytest.mark.parametrize("first_title,selected", [("董事会决议", 1), ("重大风险提示", 0)])
+def test_szse_timeout_preserves_issuer_index_and_document_fallback(configured, monkeypatch, first_title, selected):
+    from src.config import get_config
+    from src.services import market_scan_research as research
+    config = get_config()
+    config.fundamental_stage_timeout_seconds = 2
+    config.fundamental_fetch_timeout_seconds = 2
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr(research, "szse_announcement_index", hanging)
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+    def index(code, org, *_):
+        assert (code, org) == ("300017", "fixture")
+        rows = [{"代码": code, "orgId": org, "公告时间": day, "公告标题": title,
+                 "公告链接": f"https://static.cninfo.com.cn/finalpage/{day}/{1000000000+n}.PDF"}
+                for n, title in enumerate([first_title, "关于回购股份实施结果的公告"])]
+        return {"rows": rows, "query": {"symbol": code}}
+
+    def excerpt(url, code, name):
+        assert str(1000000000 + selected) in url
+        return {"body_excerpt_available": True, "excerpt": "本次回购已完成。"}
+
+    monkeypatch.setattr(research, "cninfo_announcement_index", index)
+    monkeypatch.setattr(research, "announcement_excerpt", excerpt)
+    result = ScanResearchCollector(8)({**CANDIDATE, "code": "300017", "name": "网宿科技"})
+    calls = [e for e in result["diagnostics"] if e["stage"] == "announcements"]
+    assert calls[0]["timeout_budget"] <= 1 and calls[0]["error_class"] == "TimeoutError"
+    assert result["announcements"]["body_excerpt_count"] == 1
+    assert result["announcements"]["items"][0]["title"] == ("关于回购股份实施结果的公告" if selected else first_title)
+    assert len([e for e in calls if e["provider"].startswith("official_document:")]) == 1
+    assert any(e["stage"] == "news" for e in result["diagnostics"])

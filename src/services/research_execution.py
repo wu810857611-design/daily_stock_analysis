@@ -37,7 +37,7 @@ _CALL_PHASES = {
     "worker_started", "transport_setup_started", "callback_started", "callback_completed",
     "worker_error", "sdk_import_started", "sdk_ready", "sdk_call_started",
     "sdk_call_returned", "sdk_call_failed", "response_validation_started",
-    "response_validation_completed", "review_failed", "result_serializing",
+    "response_validation_completed", "review_array_wrapped", "review_failed", "result_serializing",
     "result_serialized", "result_writing", "result_closed", "exit_requested",
     "http_send_started", "http_send_returned", "http_send_failed",
 }

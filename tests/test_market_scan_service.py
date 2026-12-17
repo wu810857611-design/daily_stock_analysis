@@ -4128,3 +4128,52 @@ def test_historical_excerpts_are_reviewable_but_never_fill_recent_coverage(tmp_p
         block = market_scan._review_input(candidate)["research_evidence"]["historical_announcements"]
         assert block["items"][0]["excerpt"] == "历史披露" and "rejected" not in json.dumps(block)
         assert candidate["facts"]["official_announcements"]["items"] == []
+
+
+@pytest.mark.parametrize("problem,expected", [
+    ("omitted", "response_json_not_object"), ("scalar", "response_json_not_object"),
+    ("duplicate", "response_code_mismatch"), ("wrong", "response_code_mismatch"),
+    ("numeric", "response_numeric_fact_mismatch"), ("truncated", "response_json_invalid"),
+    ("verdict", "response_verdict_invalid"),
+])
+def test_review_array_never_bypasses_batch_guards(monkeypatch, problem, expected):
+    def completion(**kwargs):
+        data = json.loads(kwargs["messages"][1]["content"])
+        if "retry_feedback" in data and expected == "response_json_not_object":
+            assert "reviews" in data["retry_feedback"]["required_root"]
+        row = dict(code="600103", verdict="watch", hard_risk=False, entry_timing_only=False,
+                   watch_reason_code="other", confidence=0.7, numeric_facts={"price": 3.5, "currency": "CNY"},
+                   facts=[], risks=[], inferences=[], invalidators=[], view="观察", thesis="观察")
+        if problem == "omitted":
+            del row["risks"]
+        if problem == "wrong":
+            row["code"] = "600104"
+        if problem == "numeric":
+            row["numeric_facts"]["price"] = 9
+        if problem == "verdict":
+            row["verdict"] = "unknown"
+        content = json.dumps([row, row] if problem == "duplicate" else [row])
+        if problem == "scalar":
+            content = json.dumps("sensitive-text")
+        if problem == "truncated":
+            content = content[:-1]
+        return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+    _install_review_completion(monkeypatch, completion)
+    reviewer = build_litellm_reviewer("qwen")
+    with pytest.raises(ValueError, match=expected):
+        reviewer([{"code": "600103", "price": 3.5}])
+    assert reviewer.diagnostics["status"] == "failed"
+    assert "sensitive-text" not in str(reviewer.diagnostics)
+    if problem == "scalar":
+        assert reviewer.diagnostics["requests"][0]["json_root_type"] == "str"
+
+
+@pytest.mark.parametrize("content", [
+    '{"reviews":[{"verdict":"reject","verdict":"pass"}]}',
+    '[{"numeric_facts":{"amount":100,"amount":200}}]',
+    '[{"reviews":[]}',
+])
+def test_review_parser_rejects_ambiguous_or_incomplete_envelopes(content):
+    with pytest.raises(ValueError, match="response_json_invalid"):
+        market_scan._json_object_from_text(content)
