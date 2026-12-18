@@ -575,6 +575,31 @@ class TestAnalyzerGenerateText:
         assert "API Key" not in result.error_message
         assert "API Key" not in result.analysis_summary
 
+    def test_qwen_structured_analysis_mode_is_scoped_to_validated_wire_calls(self):
+        analyzer = self._make_analyzer()
+        analyzer._config_override = SimpleNamespace(
+            litellm_model="openai/qwen4-max", litellm_fallback_models=["deepseek/deepseek-flash"],
+            llm_model_list=[],
+        )
+        def reply(content):
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=[
+            reply("invalid"), reply('{"analysis_summary":"ok"}'), reply("text"),
+        ]) as dispatch:
+            _, model, _ = analyzer._call_litellm(
+                "JSON", {}, response_validator=analyzer._validate_json_response,
+            )
+            assert model == "deepseek/deepseek-flash"
+            analyzer._call_litellm("text", {})
+        structured, fallback, plain = [call.args[1] for call in dispatch.call_args_list]
+        assert structured["response_format"] == {"type": "json_object"}
+        assert structured["extra_body"]["enable_thinking"] is False
+        assert structured["temperature"] == 0.1
+        for kwargs in (fallback, plain):
+            assert "response_format" not in kwargs
+            assert "enable_thinking" not in kwargs.get("extra_body", {})
+
     def test_call_litellm_stream_aggregates_chunks_and_reports_progress(self):
         analyzer = self._make_analyzer()
         analyzer._config_override = SimpleNamespace(

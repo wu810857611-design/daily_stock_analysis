@@ -142,7 +142,7 @@ historical_announcements 仅作历史背景，引用时标明披露日期，不�
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。
 20日和60日区间涨跌幅按 momentum20、momentum60 的小数值乘100后表示为百分比，不得写入日涨跌幅。
-今日涨跌幅使用契约change_pct。历史新闻涨跌幅和龙虎榜成交额须单列日期、来源和该股原值，盘中涨幅不得当作收盘涨幅。
+今日涨跌幅使用契约change_pct。今日快照和历史披露分句写，分别标明“今日”和完整交易日期，无法核实的历史数字只描述风险。历史新闻涨跌幅和龙虎榜成交额须单列日期、来源和该股原值，盘中涨幅不得当作收盘涨幅。
 财务数据按 field_periods 和 period_basis 区分年报、季报和滚动口径。近期公告查询为空只能说明该来源未返回记录。
 历史公告或其他来源的估值与当前numeric_fact_contract冲突时，不得用历史数字覆盖快照，
 也不得将两者当作同一口径。当前输出结构不能安全并列这些数字时，应保留来源、日期、
@@ -417,7 +417,7 @@ def _review_retry_feedback(
         "response_no_choices", "response_finish_reason", "response_empty_content",
         "response_json_missing", "response_json_invalid", "response_json_not_object",
         "response_reviews_invalid", "response_code_mismatch", "response_verdict_invalid",
-        "response_numeric_fact_mismatch",
+        "response_numeric_fact_mismatch", "response_review_fields_invalid",
     }
     if exc.reason_code not in safe_codes:
         return None
@@ -456,7 +456,7 @@ def _review_retry_feedback(
             if field == "change_pct" and error.get("horizon") in {"momentum20", "momentum60"}:
                 hints.append({"field": error["horizon"], "expected_ratio": candidate.get(error["horizon"])})
                 continue
-            if kind in {"dated_claim_mismatch", "unsupported_dated_claim"} and field in {"pe", "amount", "change_pct"}:
+            if kind in {"dated_claim_mismatch", "unsupported_dated_claim"} and field in {"pe", "amount", "change_pct", "price", "turnover_rate"}:
                 hints.append({"field": field, "error": kind, "expected": error.get("expected")})
                 continue
             if field not in {"numeric_facts", "price", "change_pct", "amount", "pe", "pb", "currency"}:
@@ -642,21 +642,27 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                 "response_code_mismatch", missing_codes=missing_codes,
                 duplicate_codes=duplicate_codes, unexpected_codes=unexpected_codes,
             )
-        invalid_verdict_codes = sorted(
-            str(item.get("code") or "") for item in reviews
-            if item.get("verdict") not in ("pass", "watch", "reject")
-        )
-        if invalid_verdict_codes:
-            raise ReviewResponseError(
-                "response_verdict_invalid", invalid_codes=invalid_verdict_codes,
-            )
         inputs = {str(candidate["code"]): candidate for candidate in candidates}
-        inconsistencies = {
-            str(item["code"]): errors for item in reviews
-            if (errors := validate_review_facts(item, inputs[str(item["code"])], require_echo=True))
-        }
+        accepted, invalid_verdicts, invalid_fields = [], [], []
+        inconsistencies = {}
+        for item in reviews:
+            code = str(item["code"])
+            if item.get("verdict") not in ("pass", "watch", "reject"):
+                invalid_verdicts.append(code)
+            elif any(not isinstance(item.get(key, []), list)
+                     or not all(isinstance(text, str) for text in item.get(key, []))
+                     for key in ("facts", "inferences", "risks", "invalidators")):
+                invalid_fields.append(code)
+            elif errors := validate_review_facts(item, inputs[code], require_echo=True):
+                inconsistencies[code] = errors
+            else:
+                accepted.append(item)
+        if invalid_verdicts or invalid_fields:
+            reason = "response_verdict_invalid" if invalid_verdicts else "response_review_fields_invalid"
+            raise ReviewResponseError(reason, accepted_reviews=accepted,
+                                      invalid_codes=sorted(invalid_verdicts + invalid_fields),
+                                      numeric_errors=inconsistencies)
         if inconsistencies:
-            accepted = [item for item in reviews if str(item["code"]) not in inconsistencies]
             raise ReviewResponseError("response_numeric_fact_mismatch", accepted_reviews=accepted,
                                       numeric_errors=inconsistencies)
         record_isolated_phase("response_validation_completed")
@@ -679,6 +685,7 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
             "batches": [],
         })
         merged: list[Mapping[str, Any]] = []
+        isolated: list[str] = []
         try:
             codes = [str(candidate["code"]) for candidate in candidates]
             if any(not code for code in codes) or len(set(codes)) != len(codes):
@@ -723,9 +730,8 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                             provider_error_type="TimeoutError",
                         )
                     # Reserve time for later batches, and for an alternate on the first call.
-                    shares = batches_left + int(model_index == 0 and batch_attempt == 1)
-                    request_timeout = min(REVIEW_REQUEST_TIMEOUT_SECONDS, remaining / shares
-                                          if can_switch else remaining)
+                    shares = batches_left + int(can_switch and model_index == 0 and batch_attempt == 1)
+                    request_timeout = min(REVIEW_REQUEST_TIMEOUT_SECONDS, remaining / shares)
                     record = {
                         "batch": batch_number,
                         "attempt": attempt,
@@ -769,6 +775,21 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                         if can_switch and model_index == 0 and record["error_code"] == "provider_timeout":
                             primary_timed_out = True
                             attempt_plan.sort(key=lambda entry: entry[1] == 0)
+                        if not attempt_plan and isinstance(exc, ReviewResponseError) and (
+                            exc.reason_code in {"response_numeric_fact_mismatch", "response_verdict_invalid",
+                                                "response_review_fields_invalid"}
+                            and len(pending) == 1 and len(accepted) + 1 == len(batch)
+                            and len(candidates) > 1 and time.monotonic() < deadline
+                        ):
+                            # Only a uniquely attributed failure can leave the
+                            # candidate pool. Never fabricate a replacement vote.
+                            code = str(pending[0]["code"])
+                            isolated.append(code)
+                            merged.extend(accepted[str(row["code"])] for row in batch if str(row["code"]) in accepted)
+                            diagnostics["completed_candidate_count"] = len(merged)
+                            batch_summary.update(status="partial", isolated_codes=[code])
+                            completed = True
+                            break
                         if not retryable or not attempt_plan:
                             raise
                         remaining = deadline - time.monotonic()
@@ -810,6 +831,9 @@ def build_litellm_reviewer(label: str) -> Optional[Callable[[Sequence[Mapping[st
                     if last_error is not None:
                         raise last_error
                     raise RuntimeError(f"{label} reviewer batch did not complete")
+            if isolated:
+                diagnostics.update(status="partial", isolated_codes=isolated)
+                return {"reviews": merged, "isolated_codes": isolated}
             diagnostics["status"] = "completed"
             return {"reviews": merged}
         except Exception as exc:

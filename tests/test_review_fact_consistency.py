@@ -685,3 +685,50 @@ def test_session_amount_stays_bound_to_one_report(lead):
     assert errors("昨日龙虎榜显示成交额12.33亿")
     item["title"] = item["title"].replace("600103", "600104")
     assert errors(claim)
+
+
+def test_session_summary_validates_all_metrics_and_switches_back_to_snapshot():
+    item = {"published_date": "2026-12-17", "title": "襄阳轴承000678龙虎榜数据(12-17)",
+            "snippet": "交易所2026年12月17日公布的交易公开信息显示，襄阳轴承上榜。"
+                       "襄阳轴承当日收报18.46元，涨跌幅10.01%，偏离值9.86%，换手率20.73%，成交额16.83亿。"}
+    stock = {"code": "000678", "name": "襄阳轴承", "amount": 1382180000, "price": 18.75,
+             "change_pct": 1.57, "turnover_rate": 15.6, "facts": {"snapshot_fetched_at": "2026-12-18"},
+             "research_evidence": {"announcements_and_news": {"items": [item]}}}
+
+    def errors(text):
+        return validate_review_facts({"facts": [text], "numeric_facts": numeric_facts(stock)}, stock, require_echo=True)
+
+    quote = "2026-12-17东方财富Choice数据称当日收报18.46元、涨跌幅10.01%、换手率20.73%、成交额16.83亿并上龙虎榜"
+    assert not errors(quote + "，今日涨幅1.57%，现价18.75元，成交额13.8218亿")
+    assert not errors("2026-12-17新闻检索（非交易所公告）：收报18.46元、涨跌幅10.01%、换手率20.73%、成交额16.83亿")
+    assert not errors("2026-12-17龙虎榜显示当日涨跌幅10.01%，换手率20.73%，成交额16.83亿")
+    assert not errors("新闻检索（非交易所公告）：12-17收18.46元、涨10.01%、成交额16.83亿、换手20.73%")
+    assert not errors("龙虎榜昨日涨幅10.01%，今日涨幅1.57%")
+    for actual, wrong in (("18.46", "18.75"), ("10.01", "1.57"), ("20.73", "15.6"), ("16.83", "13.8218"),
+                          ("10.01", "-10.01"), ("16.83亿", "16.83万"), ("12-17", "12-16"),
+                          ("12-17", "12-19"), ("12-17", "02-30"), ("18.46元", "18.46港元")):
+        assert errors(quote.replace(actual, wrong)), wrong
+    for text in ("今日成交额16.83亿", "今日涨幅10.01%", "现价18.46元", "今日换手率20.73%"):
+        assert errors(quote + "，" + text)
+    assert errors("600468 " + quote)
+    assert errors("2026-12-17龙虎榜当日涨跌幅1.57%")
+    assert errors("2026-12-16龙虎榜显示当日成交额13.8218亿")
+    item["snippet"] += "襄阳轴承当日收报18.46元，涨跌幅9.01%，成交额16.93亿。"
+    assert errors(quote)[0]["error"] == "unsupported_dated_claim"
+
+
+def test_dated_summary_does_not_absorb_other_issuer_or_a_different_year():
+    item = {"published_date": "2026-12-31", "title": "甲公司600001龙虎榜数据",
+            "snippet": "交易所2026年12月31日公布，甲公司当日收报5元，涨跌幅-3%，成交额2亿。"}
+    stock = {"code": "600001", "name": "甲公司", "amount": 123, "change_pct": 1,
+             "facts": {"snapshot_fetched_at": "2027-01-04"},
+             "research_evidence": {"announcements_and_news": {"items": [item]}}}
+
+    def errors(text):
+        return validate_review_facts({"facts": [text]}, stock)
+
+    assert not errors("12月31日龙虎榜：当日跌幅3%，成交额2亿")
+    assert errors("昨日龙虎榜：当日跌幅3%，成交额2亿")
+    assert errors("2025-12-31龙虎榜：当日跌幅3%，成交额2亿")
+    item["snippet"] = item["snippet"].replace("成交额", "乙公司收报6元，成交额")
+    assert errors("12月31日龙虎榜显示成交额2亿")

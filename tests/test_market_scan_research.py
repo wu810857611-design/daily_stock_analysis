@@ -1194,3 +1194,59 @@ def test_szse_timeout_preserves_issuer_index_and_document_fallback(configured, m
     assert result["announcements"]["items"][0]["title"] == ("关于回购股份实施结果的公告" if selected else first_title)
     assert len([e for e in calls if e["provider"].startswith("official_document:")]) == 1
     assert any(e["stage"] == "news" for e in result["diagnostics"])
+
+
+def test_pdf_full_title_requires_exact_official_heading():
+    from src.services.research_evidence import _issuer_title_matches_header
+    title = "天津百利特精电气股份有限公司2026年第一次临时股东会资料"
+    header = "1\n天津百利特精电气股份有限公司\n2026 年第一次临时股东会资料\n二〇二六年十二月"
+    assert _issuer_title_matches_header(title, header, "600468")
+    for wrong in ("正文提到" + header, header.replace("第一次", "第二次"),
+                  header.replace("特精", "其他"), header + "证券代码：600469"):
+        assert not _issuer_title_matches_header(title, wrong, "600468")
+    assert not _issuer_title_matches_header(title, header, "HK00468")
+
+
+def test_prefer_matching_meeting_resolution_only(configured, monkeypatch):
+    from src.services import market_scan_research as research
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    titles = ["襄阳轴承：2026年第五次临时股东会法律意见", "襄阳轴承：2026年第四次临时股东会决议公告",
+              "襄阳轴承：2026年第五次临时股东会决议公告"]
+
+    def index(code, org, *_):
+        return {"rows": [{"代码": code, "orgId": org, "公告时间": day, "公告标题": title,
+                          "公告链接": f"https://static.cninfo.com.cn/finalpage/{day}/{1000000000+n}.PDF"}
+                         for n, title in enumerate(titles)], "query": {"symbol": code}}
+
+    monkeypatch.setattr(research, "cninfo_announcement_index", index)
+    result = ScanResearchCollector(6)({**CANDIDATE, "code": "000678", "name": "襄阳轴承"})
+    assert result["announcements"]["items"][0]["title"] == titles[2]
+
+
+@pytest.mark.parametrize("same_day", [True, False])
+def test_document_failure_can_use_only_a_separate_same_day_filing(configured, monkeypatch, same_day):
+    from src.services import market_scan_research as research
+    from src.services.research_evidence import AnnouncementEvidenceError
+
+    def index(code, org, now, *_):
+        rows = []
+        for n in range(3):
+            day = (now.date() - timedelta(days=int(not same_day and n > 0))).isoformat()
+            rows.append({"代码": code, "orgId": org, "公告时间": day, "公告标题": f"公司公告{n}",
+                         "公告链接": f"https://static.cninfo.com.cn/finalpage/{day}/{1000000000+n}.PDF"})
+        return {"rows": rows, "query": {"symbol": code}}
+
+    def excerpt(url, code, name):
+        if url.endswith("1000000000.PDF"):
+            raise AnnouncementEvidenceError("announcement_document_identity_mismatch")
+        return {"body_excerpt_available": True, "excerpt": "第二份文件"}
+
+    monkeypatch.setattr(research, "cninfo_announcement_index", index)
+    monkeypatch.setattr(research, "announcement_excerpt", excerpt)
+    result = ScanResearchCollector(6)(CANDIDATE)
+    first, second, third = result["announcements"]["items"]
+    assert first["body_status"] == "announcement_document_identity_mismatch" and "excerpt" not in first
+    assert "document_source" not in third
+    assert second.get("excerpt") == ("第二份文件" if same_day else None)
+    assert result["announcements"]["body_excerpt_count"] == int(same_day)
+    assert not result["announcements"]["content_reviewed"]

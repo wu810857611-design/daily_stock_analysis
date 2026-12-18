@@ -3193,10 +3193,24 @@ class GeminiAnalyzer:
                         call_kwargs.update(extra_litellm_params(model, config))
                     except AttributeError:
                         pass
+                # Limit JSON mode to structured analysis on homogeneous Qwen 4
+                # routes. Don't leak provider flags to text tasks or fallback models.
+                temperature = requested_temperature
+                if response_validator == self._validate_json_response and all(
+                    re.match(r"qwen-?4(?:[.-]|$)", wire.rsplit("/", 1)[-1], re.I)
+                    for wire in resolve_fallback_litellm_wire_models(model, recovery_model_list)
+                ):
+                    call_kwargs["response_format"] = {"type": "json_object"}
+                    call_kwargs["extra_body"] = {**(call_kwargs.get("extra_body") or {}), "enable_thinking": False}
+                    call_kwargs["messages"][0]["content"] += (
+                        "\nReturn exactly one complete JSON object. No Markdown or surrounding commentary. "
+                        "Escape quotes and line breaks inside string values."
+                    )
+                    temperature = 0.1
                 call_kwargs = apply_litellm_generation_params(
                     call_kwargs,
                     model,
-                    requested_temperature,
+                    temperature,
                     model_list=recovery_model_list,
                 )
                 route_context = build_provider_cache_route_context(

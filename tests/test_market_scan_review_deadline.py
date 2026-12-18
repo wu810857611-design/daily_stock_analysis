@@ -367,3 +367,28 @@ def test_qwen_single_array_envelope_goes_through_real_worker_and_checks(monkeypa
     assert all(r["hard_risk"] and r["verdict"] == "reject" and r["risks"] == ["重大风险"] for r in reviews)
     request, = reviewer.diagnostics["requests"]
     assert "review_array_wrapped" in [p["phase"] for p in request["execution"]["phases"]]
+
+
+def test_real_worker_quarantines_only_bad_symbol_after_fallback(monkeypatch, tmp_path):
+    path = tmp_path / "calls"
+    codes = [str(600000 + i) for i in range(7)]
+
+    def completion(**kwargs):
+        batch = json.loads(kwargs["messages"][1]["content"])["candidates"]
+        with path.open("a") as handle:
+            handle.write(json.dumps([row["code"] for row in batch]) + "\n")
+        rows = [{"code": row["code"], "verdict": "reject" if row["code"] == codes[1] else "pass",
+                 "numeric_facts": row["numeric_fact_contract"]["values"]} for row in batch]
+        for row in rows:
+            if row["code"] == codes[0]:
+                row["numeric_facts"]["amount"] *= 1000
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reviews": rows})}}]}
+
+    configure(monkeypatch, completion, request_timeout=1)
+    reviewer = market_scan.build_litellm_reviewer("deepseek")
+    result = reviewer([{"code": c, "amount": 1318250000} for c in codes])
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [codes[:4], codes[:1], codes[:1], codes[4:]]
+    assert result["isolated_codes"] == codes[:1]
+    assert [row["code"] for row in result["reviews"]] == codes[1:]
+    assert result["reviews"][0]["verdict"] == "reject"
+    assert reviewer.diagnostics["completed_candidate_count"] == 6
