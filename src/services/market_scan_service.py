@@ -3100,7 +3100,15 @@ class MarketScanService:
         )
         qwen_reviews, qwen_error = collect_qwen()
         deepseek_reviews, deepseek_error = collect_deepseek()
+        # Only explicitly quarantined missing votes can reach here without
+        # a channel error. Publish a complete intersection, preserving ranks.
         review_complete = not qwen_error and not deepseek_error
+        isolated_codes = [
+            str(row["code"]) for row in ranked
+            if review_complete and (row["code"] not in qwen_reviews or row["code"] not in deepseek_reviews)
+        ]
+        if ranked and len(isolated_codes) == len(ranked):
+            review_complete = False
 
         candidates: List[Dict[str, Any]] = []
         candidate_rejection_reasons: Dict[str, int] = {}
@@ -3133,6 +3141,9 @@ class MarketScanService:
         for rank, candidate in enumerate(ranked, start=1):
             code = str(candidate["code"])
             candidate_market = str(candidate.get("market") or "")
+            if code in isolated_codes:
+                count_candidate_rejection("isolated_review_failure", candidate_market)
+                continue
             candidate_snapshot_complete = bool(
                 market_snapshot_complete.get(candidate_market, False)
             )
@@ -3422,6 +3433,8 @@ class MarketScanService:
 
         operational_failures: List[str] = list(dict.fromkeys(self._runtime_failures))
         operational_warnings: List[str] = []
+        if isolated_codes:
+            operational_warnings.append("isolated_review_failure")
         if research_errors:
             # Stable warning fingerprints use existing PushPlus change/recovery
             # deduplication. Detailed per-symbol errors remain in diagnostics.
@@ -3488,7 +3501,8 @@ class MarketScanService:
             "l1_shortlist_count": len(l1.a_candidates) + len(l1.hk_candidates),
             "history_requested_count": len(l1.a_candidates) + len(l1.hk_candidates),
             "history_and_plan_valid_count": len(history_candidates),
-            "dual_model_reviewed_count": len(ranked) if review_complete else 0,
+            "dual_model_reviewed_count": len(candidates) if review_complete else 0,
+            "isolated_review_count": len(isolated_codes),
             "dual_model_pass_count": dual_pass_count,
             "conditional_consensus_count": conditional_consensus_count,
             "eligible_consensus_count": dual_pass_count + conditional_consensus_count,
@@ -3570,6 +3584,7 @@ class MarketScanService:
                 "history_accepted_count": len(history_candidates),
                 "history_rejections": history_rejections,
                 "llm_candidate_count": len(ranked),
+                "isolated_review_codes": isolated_codes,
                 "research_evidence_errors": research_errors,
                 "llm_calls": {
                     "qwen": 1 if ranked and self.qwen_reviewer is not None else 0,
@@ -3707,6 +3722,9 @@ class MarketScanService:
                 review["risks"].append("模型关键数值与可信输入不一致，禁止进入可执行建议")
         missing = [code for code in market_by_code if code not in reviews]
         if missing:
+            isolated = raw.get("isolated_codes") if isinstance(raw, Mapping) else None
+            if reviews and isolated == missing:
+                return reviews, ""
             return reviews, f"{label}_review_missing:{','.join(missing)}"
         return reviews, ""
 
@@ -4099,6 +4117,8 @@ def render_market_scan_markdown(result: Mapping[str, Any]) -> str:
         f"- 主动取数：{(result.get('data_policy') or {}).get('description') or '已启用'}",
         "",
     ]
+    if diagnostics.get("isolated_review_codes"):
+        lines.append("- 单股复核失败，已排除 " + "、".join(diagnostics["isolated_review_codes"]))
     block_reasons = result.get("push_block_reasons") or []
     market_block_reasons = result.get("market_block_reasons") or {}
     if block_reasons or any(market_block_reasons.values()):

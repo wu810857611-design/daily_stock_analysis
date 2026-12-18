@@ -4177,3 +4177,57 @@ def test_review_array_never_bypasses_batch_guards(monkeypatch, problem, expected
 def test_review_parser_rejects_ambiguous_or_incomplete_envelopes(content):
     with pytest.raises(ValueError, match="response_json_invalid"):
         market_scan._json_object_from_text(content)
+
+
+@pytest.mark.parametrize("bad", ["numeric", "verdict", "fields"])
+def test_isolated_stock_has_no_vote_or_plan_and_peers_keep_rank(monkeypatch, tmp_path, bad):
+    calls = []
+
+    def completion(**kwargs):
+        batch = json.loads(kwargs["messages"][1]["content"])["candidates"]
+        calls.append([row["code"] for row in batch])
+        response = _review_response(batch)
+        message = response["choices"][0]["message"]
+        payload = json.loads(message["content"])
+        for row in payload["reviews"]:
+            if row["code"] == calls[0][0]:
+                if bad == "numeric":
+                    row["numeric_facts"]["amount"] *= 1000
+                elif bad == "fields":
+                    row["risks"] = 42
+                else:
+                    row["verdict"] = "unknown"
+        message["content"] = json.dumps(payload)
+        return response
+
+    _install_review_completion(monkeypatch, completion)
+    monkeypatch.setattr(market_scan, "REVIEW_BATCH_SIZE", 2)
+    result = _service(tmp_path, qwen=ReviewRecorder(), deepseek=build_litellm_reviewer("deepseek")).run()
+    code = calls[0][0]
+    assert calls == [[code, "600002"], [code]]
+    assert result["safe_to_push"] and result["review_complete"]
+    assert "isolated_review_failure" in result["operational_warnings"]
+    diag = result["diagnostics"]
+    assert diag["isolated_review_codes"] == [code]
+    assert diag["reviewer_requests"]["deepseek"]["status"] == "partial"
+    assert diag["buy_funnel"]["dual_model_reviewed_count"] == diag["llm_candidate_count"] - 1
+    assert result["candidates"][0]["rank"] == 2
+    assert all(c["code"] != code and c["review_complete"] for c in result["candidates"])
+    assert "已排除 " + code in render_market_scan_markdown(result)
+    artifact = tmp_path / "latest.json"
+    artifact.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    assert [row["code"] for row in load_candidate_plans(artifact, now=NOW)] == ["600002"]
+
+
+def test_disjoint_reviews_cannot_form_a_trusted_scan(monkeypatch, tmp_path):
+    def reviewer(index):
+        def review(batch):
+            payload = ReviewRecorder()(batch)
+            payload["isolated_codes"] = [payload["reviews"].pop(index)["code"]]
+            return payload
+        return review
+
+    result = _service(tmp_path, qwen=reviewer(0), deepseek=reviewer(1),
+                      config_overrides={"final_top_n": 2}).run()
+    assert not result["safe_to_push"] and not result["review_complete"]
+    assert result["operational_status"] == "failed" and not result["candidates"]

@@ -421,19 +421,40 @@ class ScanResearchCollector:
                             and re.search(r"回购.*(?:实施结果|实施完成|完成公告)", row["title"])):
                         items.insert(0, items.pop(position))
                         break
+            if not background and items and "法律意见" in items[0]["title"]:
+                meeting = items[0]["title"].split("法律意见")[0]
+                for position, row in enumerate(items[1:3], 1):
+                    if (meeting.endswith(("股东会", "股东大会"))
+                            and row["published_date"][:10] == items[0]["published_date"][:10]
+                            and row["title"].startswith(meeting + "决议")):
+                        items.insert(0, items.pop(position))
+                        break
             announcements.update(status="partial" if items else "no_results", items=items[:3])
-            # At most one document per candidate; preserve an index if its
-            # body is inaccessible, and never claim an excerpt is full review.
-            for item in announcements["items"][:1]:
+            # One successful excerpt. If the first document fails, a
+            # different same-day filing may use the remaining stage budget.
+            documents = announcements["items"][:1]
+            if documents and not background:
+                first = documents[0]
+                documents += [row for row in announcements["items"][1:]
+                              if row["url"] != first["url"]
+                              and row["published_date"][:10] == first["published_date"][:10]][:1]
+            for position, item in enumerate(documents):
+                if position and budget.deadline - time.monotonic() < 0.05:
+                    break
                 try:
                     document_url = announcement_document_url(item["url"], code, item["published_date"])
                     item["document_source"] = document_url
-                    document = cached_call(budget, lambda: announcement_excerpt(document_url, code,
-                                             str(candidate.get("name") or "")), f"official_document:{item['url']}:{code}",
-                                           reserve_for_fallback=False)
+                    title_args = ({"index_title": item["title"]} if source == "cninfo" and not offshore
+                                  and "股份有限公司" in item["title"] else {})
+                    document = cached_call(
+                        budget, lambda: announcement_excerpt(document_url, code, str(candidate.get("name") or ""),
+                                                             **title_args),
+                        f"official_document:{item['url']}:{code}", reserve_for_fallback=False,
+                    )
                     item.update(document)
                     item["fetched_at"] = next((e.get("fetched_at", "") for e in reversed(events)
                                                 if e.get("provider") == f"official_document:{item['url']}:{code}"), "")
+                    break
                 except Exception as exc:
                     item["body_status"] = getattr(exc, "error_class", type(exc).__name__)
                     if getattr(exc, "evidence_diagnostics", None):

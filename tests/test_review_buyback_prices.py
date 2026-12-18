@@ -273,8 +273,9 @@ def test_buyback_mismatch_retries_only_affected_channel_and_preserves_dual_gate(
     _install_review_completion(monkeypatch, completion)
     result = _service(tmp_path, qwen=build_litellm_reviewer("qwen"), deepseek=build_litellm_reviewer("deepseek"),
                       research_loader=lambda _: research).run()
-    selected = next(c for c in result["candidates"] if c["code"] == "600001")
-    assert result["review_complete"] is correct_on_retry
+    by_code = {c["code"]: c for c in result["candidates"]}
+    assert result["review_complete"] and result["safe_to_push"]
+    assert by_code["600002"]["review_complete"] is True
     assert all("retry_feedback" not in b for m, b in calls if m == "openai/test-qwen")
     attempts = [b for m, b in calls if m == "deepseek/test-deepseek" and any(
         c["code"] == "600001" for c in b["candidates"])]
@@ -284,9 +285,13 @@ def test_buyback_mismatch_retries_only_affected_channel_and_preserves_dual_gate(
         "field": "buyback_high", "error": "buyback_price_mismatch", "date": "2026-07-28",
         "currency": "CNY", "expected": 8.4}]}
     if correct_on_retry:
-        assert selected["deepseek_review"]["numeric_consistency"]["status"] == "checked"
+        assert by_code["600001"]["deepseek_review"]["numeric_consistency"]["status"] == "checked"
+        assert not result["diagnostics"]["isolated_review_codes"]
     else:
-        assert selected["eligible_for_intraday_review"] is False
+        assert "600001" not in by_code
+        assert result["diagnostics"]["isolated_review_codes"] == ["600001"]
+        assert result["diagnostics"]["buy_funnel"]["dual_model_reviewed_count"] == len(by_code)
+        assert "isolated_review_failure" in result["operational_warnings"]
 
 
 def test_completed_buyback_range_is_not_a_trade_on_the_publication_day():

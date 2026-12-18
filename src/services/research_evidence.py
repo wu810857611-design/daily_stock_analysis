@@ -396,7 +396,23 @@ def _adobe_cid_excerpt(data: bytes) -> str:
     return "\n".join(parts)
 
 
-def announcement_excerpt(url: str, code: str, name: str) -> dict:
+def _issuer_title_matches_header(title: str, text: str, code: str) -> bool:
+    """Use only an exact issuer heading from the verified mainland index."""
+    if not re.fullmatch(r"\d{6}", code):
+        return False
+    title = "".join(title.split())
+    issuer = re.match(r"([\u4e00-\u9fff]{2,32}?股份有限公司)(?=\d{4}年|关于|公告|[:：])", title)
+    if not issuer:
+        return False
+    # A mention of another firm in the body, or conflicting security codes,
+    # must never establish the issuer of the document.
+    header = "".join(text[:600].split())
+    codes = re.findall(r"(?:证券|股票)代码[:：]?(\d{6})(?!\d)", header)
+    return (not set(codes).difference({code})
+            and re.match(r"^\d{0,3}" + re.escape(title), header) is not None)
+
+
+def announcement_excerpt(url: str, code: str, name: str, *, index_title: str = "") -> dict:
     """Read a bounded excerpt only from a validated official PDF URL.
 
     Caller supplies a killable deadline. No redirects, unlimited reads, or
@@ -465,7 +481,7 @@ def announcement_excerpt(url: str, code: str, name: str) -> dict:
             unicodedata.normalize("NFKC", text[:1600])))
     if len(compact) < 80:
         raise AnnouncementEvidenceError("announcement_document_text_missing", evidence)
-    if not identity_present:
+    if not identity_present and not _issuer_title_matches_header(index_title, text, code):
         raise AnnouncementEvidenceError("announcement_document_identity_mismatch", evidence)
     return {"excerpt": text[:2000], "document_source": url,
             "extraction": "official_pdf_first_three_pages", "document_bytes": len(data),
