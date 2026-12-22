@@ -1124,7 +1124,8 @@ def test_hk_missing_statement_uses_verified_period_or_preserves_ttm(configured, 
         assert "financial_report.report_date" in data["missing_fields"] and "hk_period:TimeoutError" in data["errors"]
 
 
-def test_timeout_reuses_only_same_day_verified_background(configured, monkeypatch):
+@pytest.mark.parametrize("failure", ["index", "document", "other_document"])
+def test_timeout_reuses_only_same_day_verified_background(configured, monkeypatch, failure):
     from src.config import get_config
     from src.services.market_scan_research import _previous_background
 
@@ -1149,11 +1150,25 @@ def test_timeout_reuses_only_same_day_verified_background(configured, monkeypatc
     def index(code, org_id, end, days):
         if days == 3:
             return {"rows": [], "query": {"total_announcements": 0, "has_more": False}}
-        raise TimeoutError("historical index")
+        if failure == "index":
+            raise TimeoutError("historical index")
+        url = item["url"] if failure == "document" else item["url"].replace("Id=123", "Id=456")
+        return {"query": query, "rows": [{"代码": code, "orgId": org_id, "公告时间": day,
+                                         "公告标题": item["title"], "公告链接": url}]}
 
+    def timeout(*args):
+        raise TimeoutError("PDF")
+
+    monkeypatch.setattr("src.services.market_scan_research.announcement_excerpt", timeout)
     monkeypatch.setattr("src.services.market_scan_research.cninfo_announcement_index", index)
     evidence = ScanResearchCollector(6, previous_scan=previous)(CANDIDATE)
-    assert "historical_announcements:TimeoutError" in evidence["errors"]
+    section = "historical_announcements" if failure == "index" else "historical_announcement_body"
+    assert f"{section}:TimeoutError" in evidence["errors"]
+    assert evidence["announcements"]["coverage_reason"] == "empty_index"
+    if failure == "other_document":
+        assert not evidence["historical_announcements"].get("reused_from_previous_scan")
+        assert not evidence["historical_announcements"]["body_excerpt_count"]
+        return
     assert evidence["historical_announcements"]["reused_from_previous_scan"]
     assert evidence["announcements"]["status"] == "no_results" and "announcement_body" in evidence["missing_fields"]
     for invalid in ({"url": item["url"].replace(code, "600001")}, {"source": "news"}, {"document_sha256": ""},
@@ -1250,3 +1265,33 @@ def test_document_failure_can_use_only_a_separate_same_day_filing(configured, mo
     assert second.get("excerpt") == ("第二份文件" if same_day else None)
     assert result["announcements"]["body_excerpt_count"] == int(same_day)
     assert not result["announcements"]["content_reviewed"]
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_code", "wrong_host"])
+def test_szse_boundary_filing_is_never_recent(configured, monkeypatch, case):
+    from src.services import market_scan_research as research
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2026-12-21T20:05:01+08:00").astimezone(tz)
+
+    url = "https://disc.static.szse.cn/disc/disk03/finalpage/2026-12-18/2a3533d5-f699-434a-857b-99e642d64d01.PDF"
+    row = {"代码": "301529" if case != "wrong_code" else "301528", "公告标题": "公告",
+           "公告时间": "2026-12-18T18:24:27+08:00",
+           "公告链接": url if case != "wrong_host" else "https://example.org/other.pdf"}
+    monkeypatch.setattr(research, "datetime", FrozenDatetime)
+    monkeypatch.setattr(research, "szse_announcement_index", lambda *_: {"rows": [row], "query": {}})
+    monkeypatch.setattr(research, "announcement_excerpt",
+                        lambda *_: {"body_excerpt_available": True, "excerpt": "历史公告摘录"})
+    evidence = ScanResearchCollector(6)({"code": "301529", "name": "福赛科技"})
+    recent = evidence["announcements"]
+    assert recent["status"] == "invalid_payload" and not recent["items"]
+    assert "announcement_body" in evidence["missing_fields"] and recent["rejected_rows"]
+    if case == "valid":
+        assert recent["coverage_reason"] == "outside_window"
+        assert evidence["historical_announcements"]["body_excerpt_count"] == 1
+        assert evidence["historical_announcements"]["evidence_type"] == "historical_context_only"
+    else:
+        assert recent["coverage_reason"] == "index_rejected"
+        assert "historical_announcements" not in evidence

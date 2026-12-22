@@ -140,6 +140,56 @@ def _prose_matches(field: str, expected: float, observed: float, literal: str,
                         abs_tol=max(base, rounding) + 1e-12)
 
 
+def _relative_range(match: re.Match, prefix: str, suffix: str) -> bool:
+    """A distance range with a final percent sign is not an absolute quote."""
+    if not re.search(r"距(?:离)?\s*$", prefix) or not match[0].startswith(("现价", "当前价", "最新价")):
+        return False
+    if re.search(r"止损[^，。；;\n]{0,36}$", prefix):
+        return False  # Never bypass an explicit stop's plan and currency checks.
+    bounds = re.match(r"\s*[%％]?\s*[-~～至到–—]\s*(\d+(?:\.\d+)?)\s*[%％](?!\s*(?:元|港币|港元|人民币|HKD|CNY))",
+                      suffix, re.I)
+    return bool(bounds and re.fullmatch(r"\d+(?:\.\d+)?", match[1])
+                and 0 <= float(match[1]) <= float(bounds[1]) <= 100)
+
+
+_WIRE_QUOTE = (
+    r"(盘中[涨跌](?:超)?\d+(?:\.\d+)?[%％][，,]\s*截至发稿[，,]?\s*"
+    r"[涨跌]\d+(?:\.\d+)?[%％][，,]?\s*报\d+(?:\.\d+)?港元)[，,]\s*"
+)
+
+
+def _wire_quote_key(quote: str) -> str:
+    return re.sub(r"[，,\s]", "", quote).replace("％", "%")
+
+
+def _wire_turnover(item: Mapping, code: str, name: str, snapshot: str, records: dict) -> None:
+    """Use only a dated, single-issuer HK dispatch, never the crawl timestamp."""
+    if item.get("headline_only") or not item.get("source"):
+        return
+    try:
+        published = datetime.fromisoformat(str(item.get("published_at") or ""))
+        fetched = datetime.fromisoformat(snapshot)
+    except ValueError:
+        return
+    if not published.tzinfo or not fetched.tzinfo or published > fetched:
+        return
+    if (published.utcoffset() != timedelta(hours=8) or published.date() != fetched.date()
+            or not re.match(rf"^{re.escape(name)}[（(]{code[2:]}(?:\.HK)?[)）]盘中", str(item.get("title") or ""))):
+        return
+    lead = re.split(r"[。；;！？\n]", str(item.get("snippet") or ""), maxsplit=1)[0]
+    trade = re.fullmatch(
+        rf"(\d{{1,2}})月(\d{{1,2}})日[，,]\s*{re.escape(name)}"
+        + _WIRE_QUOTE + r"成交额(\d+(?:\.\d+)?)(亿|万)?港元",
+        lead.strip(),
+    )
+    if trade and (int(trade[1]), int(trade[2])) == (published.month, published.day):
+        value = float(trade[4]) * {"亿": 1e8, "万": 1e4}.get(trade[5], 1)
+        if 0 < value < math.inf:
+            stamp = published.isoformat(timespec="minutes")[:16]
+            key = ("wire_amount", (str(item["source"]), stamp))
+            records.setdefault(key, set()).add((_wire_quote_key(trade[3]), value))
+
+
 # Only admit source-specific figures with an identifiable issuer, date and unit.
 # These values never replace numeric_facts in the required snapshot echo.
 def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
@@ -168,6 +218,8 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 day = date.fromisoformat(str(item.get("published_date") or "")[:10])
             except ValueError:
                 continue
+            if day == current and offshore and block == "announcements_and_news":
+                _wire_turnover(item, code, name, str(facts.get("snapshot_fetched_at") or ""), records)
             if day >= current:
                 continue
             if offshore:
@@ -297,6 +349,17 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
                   same_day: bool = False, code: str = "") -> set[float] | None:
     """Resolve a metric in one dated clause. None means live, empty means unverified."""
     clause = re.split(r"[。！？；;\n]", prefix)[-1]
+    if field == "amount" and code.startswith("HK"):
+        wire = re.search(
+            r"新闻[（(]([^（）()，,。；;\s]{1,30}?)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})[）)][：:]"
+            r"\s*" + _WIRE_QUOTE + r"$", clause,
+        )
+        if wire:
+            values = records.get(("wire_amount", (wire[1], wire[2])), set())
+            if wire[2][:10] != cutoff or len(values) != 1:
+                return set()
+            quote, amount = next(iter(values))
+            return {amount} if quote == _wire_quote_key(wire[3]) else set()
     dates = list(_SESSION_DATE.finditer(clause))
     if not dates:
         return None
@@ -410,6 +473,9 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                             # A marked research date is not a PE/PB multiple;
                             # keep the original risk and all numeric checks.
                             continue
+                if (field == "price" and not match.group(2)
+                        and _relative_range(match, prefix, text[match.end():match.end() + 64])):
+                    continue
                 if (field == "price" and not match.group(2)
                         and re.match(r"[%％]", text[match.end():])
                         and _stop_distance_context(text[max(0, match.start() - 96):match.start()],
