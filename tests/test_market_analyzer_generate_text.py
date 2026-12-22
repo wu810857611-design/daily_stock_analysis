@@ -294,7 +294,8 @@ class TestAnalyzerGenerateText:
         primary_backend.generate.assert_called()
         fallback_backend.generate.assert_called()
 
-    def test_analyze_preserves_litellm_text_fallback_after_codex_cli_primary_failure(self):
+    def test_analyze_preserves_litellm_text_fallback_after_codex_cli_primary_failure(self, caplog):
+        caplog.set_level("INFO", logger="src.analyzer")
         from src.analyzer import AnalysisResult, _AllModelsFailedError
         from src.llm.generation_backend import GenerationBackend, GenerationError, GenerationErrorCode
 
@@ -356,6 +357,8 @@ class TestAnalyzerGenerateText:
              patch("src.analyzer.persist_llm_usage") as mock_persist:
             result = analyzer.analyze({"code": "600519", "stock_name": "贵州茅台"})
 
+        assert "[LLM返回] provider/fallback-model 文本兜底" in caplog.text
+        assert "股票=600519 配置模型=codex_cli 实际模型=provider/fallback-model" in caplog.text
         assert result.analysis_summary == "纯文本兜底摘要"
         assert result.raw_response == "这不是 JSON，而是 fallback 模型返回的纯文本分析"
         assert result.model_used == "provider/fallback-model"
@@ -599,6 +602,51 @@ class TestAnalyzerGenerateText:
         for kwargs in (fallback, plain):
             assert "response_format" not in kwargs
             assert "enable_thinking" not in kwargs.get("extra_body", {})
+
+    @pytest.mark.parametrize("mode", ["retry_ok", "retry_failed", "nested", "fenced", "filtered", "ambiguous"])
+    def test_qwen_whole_response_and_bounded_retry(self, mode, caplog):
+        analyzer = self._make_analyzer()
+        primary, backup = "openai/qwen4-max", "deepseek/deepseek-flash"
+        analyzer._config_override = SimpleNamespace(
+            litellm_model=primary, litellm_fallback_models=[backup], llm_model_list=[],
+        )
+
+        def reply(content, reason="stop"):
+            return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
+
+        valid = reply('{"analysis_summary":"complete"}')
+        cut = reply('{"analysis_summary":"DO_NOT_REPEAT', "length")
+        cases = {
+            "retry_ok": [cut, valid],
+            "nested": [reply('{"plan":{},"analysis_summary":"unfinished'), valid],
+            "fenced": [reply('```json\n{"plan":{},"analysis_summary":"unfinished'), valid],
+            "retry_failed": [cut, cut, valid],
+            "filtered": [reply('{"analysis_summary":"private', "content_filter"), valid],
+            "ambiguous": [reply('{"analysis_summary":"a"}{"analysis_summary":"b"}'), valid],
+        }
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=cases[mode]) as dispatch:
+            answer, model, _ = analyzer._call_litellm(
+                "report", {"max_tokens": 8192}, stream=mode == "retry_ok",
+                response_validator=analyzer._validate_json_response,
+            )
+        calls = dispatch.call_args_list
+        assert json.loads(answer) == {"analysis_summary": "complete"}
+        assert model == (primary if mode in ("retry_ok", "nested", "fenced") else backup)
+        assert [c.args[0] for c in calls] == {
+            "retry_ok": [primary, primary], "retry_failed": [primary, primary, backup],
+            "nested": [primary, primary], "fenced": [primary, primary],
+            "filtered": [primary, backup], "ambiguous": [primary, backup],
+        }[mode]
+        for idx, call in enumerate(calls):
+            options = call.args[1]
+            assert not options.get("stream")
+            assert options["max_tokens"] == 8192
+            assert ("response_format" in options) == (call.args[0] == primary)
+            assert ("Regenerate" in options["messages"][-1]["content"]) == (idx == 1 and call.args[0] == primary)
+            assert "DO_NOT_REPEAT" not in str(options["messages"])
+        assert "DO_NOT_REPEAT" not in caplog.text
+        if mode.startswith("retry"):
+            assert "finish=length" in caplog.text and "retry=True" in caplog.text
 
     def test_call_litellm_stream_aggregates_chunks_and_reports_progress(self):
         analyzer = self._make_analyzer()

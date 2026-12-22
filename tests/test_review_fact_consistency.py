@@ -732,3 +732,48 @@ def test_dated_summary_does_not_absorb_other_issuer_or_a_different_year():
     assert errors("2025-12-31龙虎榜：当日跌幅3%，成交额2亿")
     item["snippet"] = item["snippet"].replace("成交额", "乙公司收报6元，成交额")
     assert errors("12月31日龙虎榜显示成交额2亿")
+
+
+@pytest.mark.parametrize("suffix", ["2-7%", "2%至7%", "2.0 ～ 7.5％", "2–7%"])
+def test_entry_distance_range_is_not_an_absolute_price(suffix):
+    stock = {"code": "000700", "price": 18.34}
+    text = "入场区17.10-18.03距当前价约" + suffix + "回调空间"
+    assert not validate_review_facts({"inferences": [text]}, stock)
+    assert validate_review_facts({"inferences": [text + "，当前价2元"]}, stock)
+    assert validate_review_facts({"view": text, "numeric_facts": {"price": 2, "currency": "CNY"}}, stock)
+
+
+@pytest.mark.parametrize("text", ["当前价约2-7%", "距当前价2元-7%", "距当前价2至7元", "距当前价7-2%",
+                                  "止损7.9距现价2-7%", "距当前价2-7%港元", "距当前价2-7%人民币"])
+def test_relative_range_requires_unambiguous_percent_context(text):
+    assert validate_review_facts({"facts": [text]}, {"code": "000700", "price": 18.34})
+
+
+def test_same_day_wire_turnover_is_scoped_to_issuer_source_and_minute():
+    item = {"source": "财中社", "published_date": "2026-12-21", "published_at": "2026-12-21T14:21:00+08:00",
+            "title": "药明康德(02359)盘中涨超4%",
+            "snippet": "12月21日，药明康德盘中涨超4%，截至发稿，涨3.55%，报198.10港元，成交额6.65亿港元。其他消息"}
+    wire = {"items": [item]}
+    stock = {"code": "HK02359", "name": "药明康德", "amount": 951718864.9,
+             "facts": {"snapshot_fetched_at": "2026-12-21T20:09:10+08:00"},
+             "research_evidence": {"announcements_and_news": wire}}
+    text = "新闻（财中社2026-12-21T14:21）：盘中涨超4%，截至发稿涨3.55%报198.10港元，成交额6.65亿港元"
+    def check(t):
+        return validate_review_facts({"facts": [t]}, stock)
+
+    assert not check(text + "，快照收盘成交额9.52亿HKD")
+    assert check(text + "，快照收盘成交额6.65亿港元")
+    for before, after in [("亿港元", "亿人民币"), ("14:21", "14:20"), ("财中社", "其他来源"),
+                          ("3.55", "5.55"), ("198.10", "918.10"), ("2026-12-21", "2026-12-20"),
+                          ("6.65", "9.52"), ("6.65", "6650"), ("截至发稿", "截至收盘")]:
+        assert check(text.replace(before, after))
+    for change in ({"headline_only": True}, {"title": "药明康德(02358)盘中涨超4%"},
+                   {"snippet": item["snippet"].replace("药明康德", "其他公司")},
+                   {"published_at": "2026-12-21T14:21"}, {"published_date": "2026-12-20"}):
+        wire["items"] = [{**item, **change}]
+        assert check(text)
+    wire["items"] = [item, {**item, "snippet": item["snippet"].replace("6.65", "6.66")}]
+    assert check(text)
+    wire["items"] = [item]
+    stock["facts"]["snapshot_fetched_at"] = "2026-12-21T14:20:59+08:00"
+    assert check(text)

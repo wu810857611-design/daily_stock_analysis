@@ -300,6 +300,7 @@ class ScanResearchCollector:
         recent = announcements
         background = {}
         earliest = now - timedelta(days=config.news_max_age_days)
+        previous_end = earliest - timedelta(days=1)
         shenzhen = szse_stock_code(code)
         # Give the issuer, directory, index and PDF separate room when the
         # candidate has spare time. Never borrow the normal news allocation.
@@ -355,7 +356,6 @@ class ScanResearchCollector:
                     code, org_id, now, config.news_max_age_days), announcement_key)
                 # Query one *disjoint* older page only for a verified empty
                 # response. Never mask a failed lookup or rejected current row.
-                previous_end = earliest - timedelta(days=1)
                 older_days = _BACKGROUND_DAYS - config.news_max_age_days - 1
                 if (older_days >= 0 and not index["rows"] and index["query"].get("total_announcements") == 0
                         and not index["query"].get("has_more")):
@@ -371,6 +371,7 @@ class ScanResearchCollector:
                      {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"})
             announcements["query"] = index["query"]
             items = []
+            boundary_items = []
             invalid_rows = 0
             for row in index["rows"]:
                 url = str(row.get("公告链接") or "")
@@ -395,13 +396,23 @@ class ScanResearchCollector:
                     else:
                         in_window = earliest <= published <= datetime.now(now.tzinfo)
                 identity = str(row.get("代码") or "").strip().zfill(5 if code.startswith("HK") else 6)
+                # Date-filtered indexes can include releases earlier than the
+                # rolling cutoff on its first day. Keep these out of fresh evidence.
+                on_boundary = (not background and not offshore and published is not None
+                               and now.date() - timedelta(days=_BACKGROUND_DAYS) <= published.date() == earliest.date()
+                               and published < earliest and not in_window)
                 reason = ""
                 if identity != target or (source == "cninfo" and str(row.get("orgId") or "") != org_id):
                     reason = "identity_mismatch"
                 elif (not row.get("公告标题")
                         or host not in hosts
-                        or urlparse(url).scheme not in {"http", "https"} or not in_window):
+                        or urlparse(url).scheme not in {"http", "https"}):
                     reason = "invalid_title_source_or_date"
+                elif not in_window:
+                    reason = "outside_window" if on_boundary else "invalid_title_source_or_date"
+                    if on_boundary:
+                        boundary_items.append({"title": str(row["公告标题"]), "url": url,
+                                               "published_date": published.isoformat(), "source": source})
                 if reason:
                     invalid_rows += 1
                     if len(announcements["rejected_rows"]) < 10:
@@ -413,6 +424,13 @@ class ScanResearchCollector:
                 if date_only:
                     item["publication_precision"] = "date"
                 items.append(item)
+            if boundary_items and not items and len(boundary_items) == invalid_rows:
+                self._cache.pop(announcement_key, None)
+                recent.update(status="invalid_payload", body_excerpt_count=0, coverage_reason="outside_window")
+                announcements = {"evidence_type": "historical_context_only", "content_reviewed": False,
+                                 "query": index["query"], "rejected_rows": []}
+                background["historical_announcements"] = announcements
+                items = sorted(boundary_items, key=lambda row: row["published_date"], reverse=True)
             # Prefer an implementation result over routine meeting minutes
             # when the one-document budget cannot cover the whole index.
             if not background and items and re.search(r"(?:董事会|监事会).*决议", items[0]["title"]):
@@ -433,7 +451,7 @@ class ScanResearchCollector:
             # One successful excerpt. If the first document fails, a
             # different same-day filing may use the remaining stage budget.
             documents = announcements["items"][:1]
-            if documents and not background:
+            if documents:
                 first = documents[0]
                 documents += [row for row in announcements["items"][1:]
                               if row["url"] != first["url"]
@@ -451,6 +469,9 @@ class ScanResearchCollector:
                                                              **title_args),
                         f"official_document:{item['url']}:{code}", reserve_for_fallback=False,
                     )
+                    if not has_announcement_excerpt(document):
+                        item["body_status"] = "empty_excerpt"
+                        continue
                     item.update(document)
                     item["fetched_at"] = next((e.get("fetched_at", "") for e in reversed(events)
                                                 if e.get("provider") == f"official_document:{item['url']}:{code}"), "")
@@ -462,6 +483,11 @@ class ScanResearchCollector:
                     section = "historical_announcement_body" if background else "announcement_body"
                     errors.append(f"{section}:{item['body_status']}")
             announcements["body_excerpt_count"] = sum(has_announcement_excerpt(item) for item in announcements["items"])
+            if (background and items and not announcements["body_excerpt_count"] and source == "cninfo"
+                    and items[0].get("body_status") in {"TimeoutError", "ConnectionError", "ReadTimeout", "BudgetExhausted"}):
+                prior = _previous_background(self._background.get(code), code, org_id, now, previous_end)
+                if prior and prior["items"][0]["url"] == items[0]["url"]:
+                    background["historical_announcements"] = prior
             if not items:
                 self._cache.pop(announcement_key, None)
             if invalid_rows and not items:
@@ -476,6 +502,18 @@ class ScanResearchCollector:
                 prior = _previous_background(self._background.get(code), code, org_id, now, previous_end)
                 if prior:
                     background["historical_announcements"] = prior
+
+        if "coverage_reason" not in recent:
+            if recent.get("body_excerpt_count"):
+                recent["coverage_reason"] = "excerpt_available"
+            elif recent["items"]:
+                recent["coverage_reason"] = "excerpt_unavailable"
+            elif recent["status"] == "invalid_payload":
+                recent["coverage_reason"] = "index_rejected"
+            elif recent["status"] == "no_results":
+                recent["coverage_reason"] = "empty_index"
+            else:
+                recent["coverage_reason"] = "lookup_failed"
 
         news = {"status": "unavailable", "evidence_type": "news_search_not_verified_exchange_announcements",
                 "items": []}

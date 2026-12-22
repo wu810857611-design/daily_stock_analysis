@@ -3080,6 +3080,41 @@ class GeminiAnalyzer:
                 ) from fallback_exc
         return result.text, result.model, result.usage
 
+    def _retry_truncated_analysis(
+        self, exc: GenerationError, response: Any, content: str, model: str,
+        attempt: int, structured_qwen: bool,
+    ) -> bool:
+        """Bound same-model recovery to one incomplete JSON object."""
+        choices = self._get_response_field(response, "choices") or []
+        finish = self._get_response_field(choices[0], "finish_reason") if choices else None
+        if finish not in ("length", "max_tokens", "stop", "content_filter"):
+            finish = "unknown"
+        detail = (exc.details or {}).get("reason")
+        if detail not in ("invalid_json", "ambiguous_json", "empty_response",
+                          "minimal_contract_failed", "parser_contract_failed"):
+            detail = "validation_failed"
+        retry = False
+        if (structured_qwen and attempt == 0 and finish != "content_filter"
+                and exc.error_code == GenerationErrorCode.INVALID_JSON):
+            # A partial object may already contain complete nested objects.
+            # Inspect only the root. Never retry two complete answers or reuse fragments.
+            body = re.sub(r"^```(?:json)?\s*", "", content.strip(), flags=re.I)
+            if body.startswith("{") and "```" not in body:
+                try:
+                    json.JSONDecoder().raw_decode(body)
+                except json.JSONDecodeError as error:
+                    retry = (finish in ("length", "max_tokens") or error.pos == len(body)
+                             or error.msg.startswith("Unterminated string"))
+                    if retry:
+                        detail = "likely_truncated"
+        logger.warning(
+            "[LLM校验] model=%s attempt=%d reason=%s finish=%s chars=%d "
+            "json_mode=%s retry=%s detail=%s",
+            model, attempt + 1, exc.error_code.value, finish, len(content),
+            structured_qwen, retry, detail,
+        )
+        return retry
+
     def _call_litellm_impl(
         self,
         prompt: str,
@@ -3196,15 +3231,21 @@ class GeminiAnalyzer:
                 # Limit JSON mode to structured analysis on homogeneous Qwen 4
                 # routes. Don't leak provider flags to text tasks or fallback models.
                 temperature = requested_temperature
-                if response_validator == self._validate_json_response and all(
+                structured_qwen = response_validator == self._validate_json_response and all(
                     re.match(r"qwen-?4(?:[.-]|$)", wire.rsplit("/", 1)[-1], re.I)
                     for wire in resolve_fallback_litellm_wire_models(model, recovery_model_list)
-                ):
+                )
+                if structured_qwen:
+                    # A partial JSON stream has no usable intermediate result. Receive
+                    # the final completion (including usage and finish reason) together.
+                    model_stream = False
                     call_kwargs["response_format"] = {"type": "json_object"}
                     call_kwargs["extra_body"] = {**(call_kwargs.get("extra_body") or {}), "enable_thinking": False}
                     call_kwargs["messages"][0]["content"] += (
                         "\nReturn exactly one complete JSON object. No Markdown or surrounding commentary. "
-                        "Escape quotes and line breaks inside string values."
+                        "Escape quotes and line breaks inside string values. "
+                        "Keep all required fields and nest them as specified. Use concise strings, "
+                        "no pretty printing or duplicate commentary, and finish the object within budget."
                     )
                     temperature = 0.1
                 call_kwargs = apply_litellm_generation_params(
@@ -3282,25 +3323,33 @@ class GeminiAnalyzer:
                     _stream_usage = _attach_usage_audit(_stream_usage, call_kwargs["messages"])
                     last_usage = _stream_usage
                     if response_validator is not None:
-                        response_validator(_stream_text)
+                        try:
+                            response_validator(_stream_text)
+                        except GenerationError as exc:
+                            self._retry_truncated_analysis(exc, None, _stream_text, model, 0, False)
+                            raise
                     return _stream_text, model, _stream_usage
 
-                response = call_litellm_with_param_recovery(
-                    lambda kwargs: self._dispatch_litellm_completion(
-                        model,
-                        kwargs,
-                        config=config,
-                        use_channel_router=use_channel_router,
-                        router_model_names=router_model_names,
-                    ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    logger=logger,
-                )
+                for attempt in range(2 if structured_qwen else 1):
+                    response = call_litellm_with_param_recovery(
+                        lambda kwargs: self._dispatch_litellm_completion(
+                            model,
+                            kwargs,
+                            config=config,
+                            use_channel_router=use_channel_router,
+                            router_model_names=router_model_names,
+                        ),
+                        model=model,
+                        call_kwargs=call_kwargs,
+                        model_list=recovery_model_list,
+                        logger=logger,
+                    )
 
-                content = self._extract_completion_text(response)
-                if content:
+                    content = self._extract_completion_text(response)
+                    if not content:
+                        logger.warning("[LLM校验] model=%s attempt=%d reason=empty_response chars=0 json_mode=%s",
+                                       model, attempt + 1, structured_qwen)
+                        raise ValueError("LLM returned empty response")
                     usage_messages = None if audit_context is not None else call_kwargs["messages"]
                     usage = self._normalize_usage(
                         extract_usage_payload(response),
@@ -3314,9 +3363,27 @@ class GeminiAnalyzer:
                     last_model = model
                     last_usage = usage
                     if response_validator is not None:
-                        response_validator(content)
+                        try:
+                            response_validator(content)
+                        except GenerationError as exc:
+                            retry = self._retry_truncated_analysis(
+                                exc, response, content, model, attempt, structured_qwen,
+                            )
+                            if not retry:
+                                raise
+                            # A fresh request, never repair a cut-off trading plan or
+                            # echo its unvalidated numbers into the correction prompt.
+                            messages = call_kwargs["messages"]
+                            last = messages[-1]
+                            call_kwargs = {**call_kwargs, "messages": [*messages[:-1], {
+                                **last, "content": last["content"] + (
+                                    "\nThe previous JSON was cut off. Regenerate the full object. "
+                                    "Use one short sentence per explanation. Keep all required "
+                                    "keys, evidence, risk limits and decision fields."
+                                ),
+                            }]}
+                            continue
                     return (content, model, usage)
-                raise ValueError("LLM returned empty response")
 
             except Exception as e:
                 safe_error = self._sanitize_litellm_exception_text(e, config=config, model=model)
@@ -3571,6 +3638,7 @@ class GeminiAnalyzer:
 
             while True:
                 start_time = time.time()
+                text_fallback = False
                 try:
                     response_text, model_used, llm_usage = self._call_litellm(
                         current_prompt,
@@ -3588,6 +3656,7 @@ class GeminiAnalyzer:
                             name,
                             code,
                         )
+                        text_fallback = True
                         response_text = exc.last_response_text
                         model_used = exc.last_model
                         llm_usage = exc.last_usage
@@ -3597,7 +3666,9 @@ class GeminiAnalyzer:
 
                 # 记录响应信息
                 logger.info(
-                    f"[LLM返回] {model_name} 响应成功, 耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
+                    "[LLM返回] %s %s, 股票=%s, 配置模型=%s, 第%d轮, 耗时 %.2fs, 响应长度 %d 字符",
+                    model_used, "文本兜底" if text_fallback else "响应成功", code, model_name,
+                    retry_count + 1, elapsed, len(response_text),
                 )
                 if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
                     response_preview = redact_diagnostic_text(response_text, limit=300)
@@ -3606,7 +3677,7 @@ class GeminiAnalyzer:
                 logger.info(f"[LLM返回 预览]\n{response_preview}")
                 if backend_id not in LOCAL_CLI_GENERATION_BACKEND_IDS:
                     logger.debug(
-                        f"=== {model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
+                        f"=== {model_used} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
                     )
                 # Keep parser/retry progress monotonic so task progress/message never "goes backward".
                 parse_progress = min(99, 93 + retry_count * 2)
@@ -3657,6 +3728,8 @@ class GeminiAnalyzer:
                     )
                     break
 
+            logger.info("[LLM最终结果] 股票=%s 配置模型=%s 实际模型=%s 完整性重试=%d 成功=%s",
+                        code, model_name, model_used, retry_count, result.success)
             if should_persist_usage_telemetry(llm_usage):
                 persist_llm_usage(llm_usage, model_used, call_type="analysis", stock_code=code)
 
@@ -4651,6 +4724,12 @@ class GeminiAnalyzer:
         """
         try:
             _json_str, data = self._extract_analysis_json_object(text)
+        except json.JSONDecodeError as exc:
+            raise self._generation_validation_error(
+                GenerationErrorCode.INVALID_JSON,
+                reason="invalid_json",
+                message=str(exc)[:200],
+            ) from exc
         except ValueError as exc:
             reason = str(exc) or "invalid_json"
             if reason == "ambiguous_json":
@@ -4661,12 +4740,6 @@ class GeminiAnalyzer:
                 GenerationErrorCode.INVALID_JSON,
                 reason=reason,
                 message=message,
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise self._generation_validation_error(
-                GenerationErrorCode.INVALID_JSON,
-                reason="invalid_json",
-                message=str(exc)[:200],
             ) from exc
         except Exception as exc:
             raise self._generation_validation_error(

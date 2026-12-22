@@ -2920,6 +2920,7 @@ class MarketScanService:
                                                    "net_profit_parent", "operating_cash_flow", "roe", "announcement_body_excerpt",
                                                    "revenue_yoy", "net_profit_yoy", "historical_announcement_index",
                                                    "historical_announcement_excerpt")}
+        announcement_reasons: Dict[str, int] = {}
         research_errors: Dict[str, List[str]] = {}
         review_payload = []
         self._begin_stage(
@@ -3025,6 +3026,11 @@ class MarketScanService:
                 research_field_counts["announcement_body_excerpt"] += int(any(
                     has_announcement_excerpt(item) for item in (blocks["announcements"] or [])
                 ))
+                reason = research_block("announcements", "coverage_reason")
+                if reason not in ("excerpt_available", "empty_index", "outside_window", "index_rejected",
+                                  "excerpt_unavailable", "lookup_failed"):
+                    reason = "unclassified"
+                announcement_reasons[reason] = announcement_reasons.get(reason, 0) + 1
                 growth = as_mapping(as_mapping(fundamental_data.get("growth")).get("data"))
                 for field in ("revenue_yoy", "net_profit_yoy"):
                     research_field_counts[field] += int(_finite_float(growth.get(field)) is not None)
@@ -3515,6 +3521,7 @@ class MarketScanService:
             "research_unavailable_count": research_status_counts["unavailable"],
             "research_block_coverage": research_block_counts,
             "research_field_coverage": research_field_counts,
+            "announcement_coverage_reasons": announcement_reasons,
             "actionable_count": actionable_count,
             "history_rejection_reasons": history_rejection_counts,
             "candidate_rejection_reasons": candidate_rejection_reasons,

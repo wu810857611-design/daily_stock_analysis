@@ -4107,7 +4107,7 @@ def test_historical_excerpts_are_reviewable_but_never_fill_recent_coverage(tmp_p
     def research(_candidate):
         return {"status": "partial", "missing_fields": ["announcement_body"],
                 "fundamentals": {"data": {"growth": {"data": {"revenue_yoy": 0, "net_profit_yoy": -5}}}},
-                "announcements": {"status": "no_results", "items": []},
+                "announcements": {"status": "no_results", "items": [], "coverage_reason": "empty_index"},
                 "historical_announcements": {
                     "evidence_type": "historical_context_only", "rejected_rows": [{"title": "rejected"}],
                     "items": [{"published_date": "2026-07-20", "excerpt": "历史披露", "body_excerpt_available": True,
@@ -4119,6 +4119,7 @@ def test_historical_excerpts_are_reviewable_but_never_fill_recent_coverage(tmp_p
     funnel = result["diagnostics"]["buy_funnel"]
     fields = funnel["research_field_coverage"]
     total = funnel["research_attempted_count"]
+    assert funnel["announcement_coverage_reasons"] == {"empty_index": total}
     assert total > 0 and fields["revenue_yoy"] == fields["net_profit_yoy"] == total
     assert fields["historical_announcement_index"] == fields["historical_announcement_excerpt"] == total
     assert fields["announcement_body_excerpt"] == funnel["research_block_coverage"]["announcements"] == 0
