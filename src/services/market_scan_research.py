@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
-from src.services.scan_news_fallbacks import admit_news, eastmoney_news, rss_headlines
+from src.services.scan_news_fallbacks import admit_news, issuer_news_sources
 from src.services.research_execution import ResearchCallError, run_isolated
 from src.services.research_evidence import (
     announcement_document_url, announcement_excerpt, cninfo_issuer, cninfo_announcement_index, cninfo_issuers, recent_valuation,
@@ -554,18 +554,8 @@ class ScanResearchCollector:
         def issuer_news(source_budget):
             nonlocal has_company_news
             stock_name = str(candidate.get("name") or code)
-            terms = SearchService._company_identity_terms(stock_name)
-            issuer = terms[-1] if terms else code.removeprefix("HK")
-            keyword = issuer if code.startswith("HK") else code
             news["fallback_diagnostics"] = {}
-            sources = [
-                ("Eastmoney", f"eastmoney:news:{code}", lambda: eastmoney_news(keyword)),
-                ("GoogleNewsRSS", f"google:issuer_news:{code}:{now.date()}",
-                 lambda: rss_headlines(issuer, code, now, config.news_max_age_days)),
-            ]
-            if issuer != keyword and not issuer.isdigit():
-                sources.append(("EastmoneyName", f"eastmoney:issuer_news:{code}",
-                                lambda: eastmoney_news(issuer)))
+            sources = issuer_news_sources(code, stock_name, now, config.news_max_age_days)
             for provider, key, fetch in sources:
                 try:
                     rows = cached_call(source_budget, fetch, key, reserve_for_fallback=provider != sources[-1][0])

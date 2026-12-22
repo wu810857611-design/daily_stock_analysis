@@ -10,6 +10,7 @@ Covers:
   does NOT trigger AttributeError (regression guard for the old bypass bug)
 """
 import json
+import re
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -603,8 +604,19 @@ class TestAnalyzerGenerateText:
             assert "response_format" not in kwargs
             assert "enable_thinking" not in kwargs.get("extra_body", {})
 
-    @pytest.mark.parametrize("mode", ["retry_ok", "retry_failed", "nested", "fenced", "filtered", "ambiguous"])
+    def test_builtin_analysis_examples_are_json_objects(self):
+        analyzer = self._make_analyzer()
+        for prompt in (analyzer.LEGACY_DEFAULT_SYSTEM_PROMPT, analyzer.SYSTEM_PROMPT):
+            examples = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
+            assert examples
+            assert "dashboard" in json.loads(examples[0])
+            analyzer._validate_json_response(examples[0])
+
+    @pytest.mark.parametrize("mode", [
+        "retry_ok", "retry_failed", "nested", "fenced", "filtered", "ambiguous", "stop_ok", "stop_failed",
+    ])
     def test_qwen_whole_response_and_bounded_retry(self, mode, caplog):
+        caplog.set_level("INFO", logger="src.analyzer")
         analyzer = self._make_analyzer()
         primary, backup = "openai/qwen4-max", "deepseek/deepseek-flash"
         analyzer._config_override = SimpleNamespace(
@@ -616,7 +628,10 @@ class TestAnalyzerGenerateText:
 
         valid = reply('{"analysis_summary":"complete"}')
         cut = reply('{"analysis_summary":"DO_NOT_REPEAT', "length")
+        malformed = reply('{"analysis_summary":DO_NOT_REPEAT')
         cases = {
+            "stop_ok": [malformed, valid],
+            "stop_failed": [malformed, malformed, valid],
             "retry_ok": [cut, valid],
             "nested": [reply('{"plan":{},"analysis_summary":"unfinished'), valid],
             "fenced": [reply('```json\n{"plan":{},"analysis_summary":"unfinished'), valid],
@@ -627,12 +642,14 @@ class TestAnalyzerGenerateText:
         with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=cases[mode]) as dispatch:
             answer, model, _ = analyzer._call_litellm(
                 "report", {"max_tokens": 8192}, stream=mode == "retry_ok",
+                audit_context={"stock_code": "603259"},
                 response_validator=analyzer._validate_json_response,
             )
         calls = dispatch.call_args_list
         assert json.loads(answer) == {"analysis_summary": "complete"}
-        assert model == (primary if mode in ("retry_ok", "nested", "fenced") else backup)
+        assert model == (primary if mode in ("retry_ok", "nested", "fenced", "stop_ok") else backup)
         assert [c.args[0] for c in calls] == {
+            "stop_ok": [primary, primary], "stop_failed": [primary, primary, backup],
             "retry_ok": [primary, primary], "retry_failed": [primary, primary, backup],
             "nested": [primary, primary], "fenced": [primary, primary],
             "filtered": [primary, backup], "ambiguous": [primary, backup],
@@ -645,6 +662,10 @@ class TestAnalyzerGenerateText:
             assert ("Regenerate" in options["messages"][-1]["content"]) == (idx == 1 and call.args[0] == primary)
             assert "DO_NOT_REPEAT" not in str(options["messages"])
         assert "DO_NOT_REPEAT" not in caplog.text
+        if mode == "stop_ok":
+            assert "attempt=2 reason=accepted" in caplog.text
+        if mode.startswith("stop"):
+            assert "finish=stop" in caplog.text and "stock=603259 root=object parse=value" in caplog.text
         if mode.startswith("retry"):
             assert "finish=length" in caplog.text and "retry=True" in caplog.text
 

@@ -260,6 +260,10 @@ class MarketHotspotService:
             "missing_fields": ["hotspot_route", "hotspot_constituents", "leader_stocks"],
         }
 
+    def get_sector_rankings(self, limit: int = 5) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Use the same timeout and concurrency limits as the full hotspot lookup."""
+        return self._resolve_rankings("get_sector_rankings", "sector_rankings", limit, [], [])
+
     def get_concept_rankings(
         self,
         limit: int = 5,
