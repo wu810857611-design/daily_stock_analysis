@@ -1305,3 +1305,42 @@ def test_szse_boundary_filing_is_never_recent(configured, monkeypatch, case):
     else:
         assert recent["coverage_reason"] == "index_rejected"
         assert "historical_announcements" not in evidence
+
+
+def test_close_issuer_headlines_reject_market_pages_stale_events_and_cross_listings():
+    from src.services.scan_news_fallbacks import admit_news, issuer_news_sources
+    now = datetime(2026, 12, 23, 18, tzinfo=ZoneInfo("Asia/Shanghai"))
+    titles = ["三环集团(06951)股票股价_股价行情_讨论_资讯_财报_数据报告",
+              "三环集团(06951)股价下跌5%，现价港币53.8", "10月27日，三环集团下跌4.28%",
+              "三环集团发布季度业绩", "三环集团发布季度业绩"]
+    rows = [SearchResult(title, "", "https://news.google.com/rss/articles/" + str(i), "媒体",
+                         published_date=now.isoformat()) for i, title in enumerate(titles)]
+    items, stats = admit_news(rows, "GoogleNewsRSS", "300408", "三环集团", now, 3)
+    assert [i["title"] for i in items] == ["三环集团发布季度业绩"]
+    assert items[0]["headline_only"]
+    assert stats["rejected"] == {"quote_page": 1, "other_listing_quote": 1,
+                                 "outside_event_window": 1, "duplicate_title": 1}
+    assert [s[0] for s in issuer_news_sources("300408", "三环集团", now, 3)] == [
+        "Eastmoney", "EastmoneyName", "GoogleNewsRSS"]
+
+
+def test_third_same_day_filing_preserves_two_document_failures(isolated_sources, monkeypatch):
+    from src.services import market_scan_research as research
+
+    def index(code, org, now, *_):
+        day = now.date().isoformat()
+        return {"rows": [{"代码": code, "orgId": org, "公告时间": day, "公告标题": f"公告{n}",
+                          "公告链接": f"https://static.cninfo.com.cn/finalpage/{day}/{1000000000+n}.PDF"}
+                         for n in range(3)], "query": {"symbol": code}}
+
+    def excerpt(url, code, name):
+        ok = url.endswith("1000000002.PDF")
+        return {"body_excerpt_available": ok, "excerpt": "有效的第三份" if ok else ""}
+
+    monkeypatch.setattr(research, "cninfo_announcement_index", index)
+    monkeypatch.setattr(research, "announcement_excerpt", excerpt)
+    batch = ScanResearchCollector(6)(CANDIDATE)["announcements"]
+    assert batch["body_excerpt_count"] == 1
+    first, second, third = batch["items"]
+    assert first["body_status"] == second["body_status"] == "empty_excerpt"
+    assert third["excerpt"] == "有效的第三份"

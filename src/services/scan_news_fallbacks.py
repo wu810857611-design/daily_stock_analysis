@@ -57,6 +57,29 @@ def rss_headlines(name, code, now, days):
     return results
 
 
+def _headline_issue(title, code, first_date, today):
+    if re.search(r"股价行情[_|]|_讨论_资讯|股吧[_（(]|股票行情走势[_|]", title):
+        return "quote_page"
+    if not re.search(r"股价|现价|下跌|上涨|涨幅|跌幅|融资净|融券|收盘|涨停|跌停", title):
+        return ""
+    listings = re.findall(r"[（(](?:HK)?(\d{5,6})(?:\.(?:HK|SH|SZ|BJ))?[）)]", title, re.I)
+    if listings and code.removeprefix("HK") not in listings:
+        return "other_listing_quote"
+    # A publication timestamp can be fresh even when the quoted event is not.
+    event = re.search(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日", title)
+    if event:
+        year, month, day = event.groups()
+        try:
+            when = today.replace(year=int(year or today.year), month=int(month), day=int(day))
+            if not year and when > today and today.month == 1 and when.month == 12:
+                when = when.replace(year=today.year - 1)
+        except ValueError:
+            return "invalid_event_date"
+        if not first_date <= when <= today:
+            return "outside_event_window"
+    return ""
+
+
 def admit_news(items, provider, code, name, now, days):
     first_date = now.date() - timedelta(days=max(1, days) - 1)
     rejected = Counter()
@@ -90,6 +113,10 @@ def admit_news(items, provider, code, name, now, days):
         if stamp > now or stamp.date() < first_date:
             rejected["future" if stamp > now else "stale"] += 1
             continue
+        issue = _headline_issue(item.title, code, first_date, now.date())
+        if issue:
+            rejected[issue] += 1
+            continue
         if item.url in seen:
             rejected["duplicate"] += 1
             continue
@@ -103,6 +130,15 @@ def admit_news(items, provider, code, name, now, days):
     rejected["low_quality_or_irrelevant"] += len(candidates) - len(filtered.results)
     direct = [r for r in filtered.results if r.relevance_category == SearchService._DIRECT_NEWS_CATEGORY]
     rejected["not_direct"] += len(filtered.results) - len(direct)
+    unique = {}
+    for item in direct:
+        title = re.sub(r"\s+", "", item.title)
+        if title in unique:
+            rejected["duplicate_title"] += 1
+            if unique[title].snippet or not item.snippet:
+                continue
+        unique[title] = item
+    direct = list(unique.values())
     rejected["result_limit"] += max(0, len(direct) - 3)
     selected = [{"title": r.title, "snippet": r.snippet[:500], "url": r.url, "source": r.source,
                  "published_date": times[r.url][:10], "published_at": times[r.url],
@@ -118,12 +154,12 @@ def issuer_news_sources(code, stock_name, now, days):
     keyword = issuer if code.startswith("HK") else code
     sources = [
         ("Eastmoney", f"eastmoney:news:{code}", lambda: eastmoney_news(keyword)),
-        ("GoogleNewsRSS", f"google:issuer_news:{code}:{now.date()}",
-         lambda: rss_headlines(issuer, code, now, days)),
     ]
     if issuer != keyword and not issuer.isdigit():
         sources.append(("EastmoneyName", f"eastmoney:issuer_news:{code}",
                         lambda: eastmoney_news(issuer)))
+    sources.append(("GoogleNewsRSS", f"google:issuer_news:{code}:{now.date()}",
+                    lambda: rss_headlines(issuer, code, now, days)))
     return sources
 
 
@@ -136,7 +172,7 @@ def fetch_close_news(code, stock_name, now, days, timeout):
         if remaining <= 0:
             break
         try:
-            budget = remaining / 2 if index == 0 else remaining
+            budget = remaining / 2 if index < len(sources) - 1 else remaining
             rows = run_isolated(fetch, budget)
             items, counts = admit_news(rows, provider, code, stock_name, now, days)
             logger.info("[%s] 收盘新闻 %s %s", code, provider, counts)

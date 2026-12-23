@@ -3111,6 +3111,45 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
                 ) from fallback_exc
         return result.text, result.model, result.usage
 
+    @staticmethod
+    def _unwrap_qwen_report(content: str, context: Dict[str, Any], finish: str) -> str:
+        """Only normalize an unambiguous, issuer-bound array before standard validation."""
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate field")
+            return obj
+
+        def invalid_number(value):
+            raise ValueError("non-finite constant")
+
+        try:
+            rows = json.loads(content, object_pairs_hook=unique, parse_constant=invalid_number)
+        except (ValueError, RecursionError):
+            return content
+        code = context.get("stock_code")
+        name = context.get("stock_name")
+        single = len(rows) == 1 and isinstance(rows[0], dict)
+        matched = False
+        if (single and isinstance(code, str) and re.fullmatch(r"(?:HK[0-9]{5}|[0-9]{6})", code)
+                and isinstance(name, str) and name.strip() not in {"", code, f"股票{code}"}):
+            row = rows[0]
+            label = str(row.get("stock_name") or "").strip().replace("（", "(").replace("）", ")")
+            expected = name.strip().replace("（", "(").replace("）", ")")
+            codes = {code, code.removeprefix("HK")}
+            identifiers = [row[k] for k in ("code", "stock_code", "symbol", "ticker") if k in row]
+            matched = (all(isinstance(v, str) and v in codes for v in identifiers)
+                       and (label in {f"{expected}({c})" for c in codes} or (bool(identifiers) and label == expected))
+                       and all(isinstance(row.get(k), str) and row[k].strip()
+                               for k in ("analysis_summary", "trend_prediction", "operation_advice"))
+                       and isinstance(row.get("dashboard"), dict) and bool(row["dashboard"])
+                       and not isinstance(row.get("sentiment_score"), bool)
+                       and re.fullmatch(r"(?:[0-9]{1,2}|100)", str(row.get("sentiment_score"))) is not None)
+        accept = matched and finish == "stop"
+        logger.info("[LLM数组] count=%d single_object=%s identity_and_fields=%s unwrap=%s",
+                    len(rows), single, matched, accept)
+        return content.strip()[1:-1].strip() if accept else content
+
     def _record_analysis_validation(
         self, exc: Optional[GenerationError], response: Any, content: str, model: str,
         attempt: int, structured_qwen: bool, stock: str = "",
@@ -3151,7 +3190,7 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
             # A normal provider stop can still yield invalid JSON. Do not retry
             # multiple answers, filtered output, or a valid but incomplete contract.
             retry = (exc is not None and structured_qwen and attempt == 0 and finish != "content_filter"
-                     and issue not in ("extra_data", "decoder_limit")
+                     and root != "array" and issue not in ("extra_data", "decoder_limit")
                      and (incomplete or (finish == "stop" and detail == "invalid_json")))
             if exc is not None and incomplete:
                 detail = "likely_truncated"
@@ -3292,7 +3331,7 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
                     call_kwargs["response_format"] = {"type": "json_object"}
                     call_kwargs["extra_body"] = {**(call_kwargs.get("extra_body") or {}), "enable_thinking": False}
                     call_kwargs["messages"][0]["content"] += (
-                        "\nReturn exactly one complete JSON object. No Markdown or surrounding commentary. "
+                        "\nReturn exactly one complete JSON object, never an array. No Markdown or surrounding commentary. "
                         "Escape quotes and line breaks inside string values. "
                         "Keep all required fields and nest them as specified. Use concise strings, "
                         "no pretty printing or duplicate commentary, and finish the object within budget."
@@ -3416,6 +3455,12 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
                     last_usage = usage
                     if response_validator is not None:
                         try:
+                            if structured_qwen and content.lstrip().startswith("["):
+                                choices = self._get_response_field(response, "choices")
+                                content = self._unwrap_qwen_report(
+                                    content, audit_context or {},
+                                    self._get_response_field(choices[0], "finish_reason") if len(choices) == 1 else "",
+                                )
                             response_validator(content)
                         except GenerationError as exc:
                             retry = self._record_analysis_validation(
@@ -3640,6 +3685,7 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
             )
             legacy_audit_context = {
                 "stock_code": code,
+                "stock_name": name,
                 "language": report_language,
                 "market_group": _legacy_market_group(code),
                 "analysis_mode": "stock_analysis",

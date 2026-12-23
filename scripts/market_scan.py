@@ -138,6 +138,7 @@ historical_announcements 仅作历史背景，引用时标明披露日期，不�
 
 输入 numeric_fact_contract 由程序生成：change_pct 单位是百分数的百分点，0.27972 表示0.27972%，绝不能乘100；price/amount单位依currency为CNY或HKD。
 已执行回购的具体价格只能引用 buyback_prices，逐项核对日期、币种及 low（最低）、high（最高）、average（均价）。
+requires_date 为 true 的历史回购必须明确写出成交日期，披露日另列。不得作为当日股价或近期事件。
 多日表格中未列入契约的价格、公告中的回购授权上限和截至某日的累计区间都不属于单日成交。契约未列出所需日期或价格角色时，只写能核实的回购事项和风险，省略对应价格。明确未回购的期间不得写成有成交。
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。

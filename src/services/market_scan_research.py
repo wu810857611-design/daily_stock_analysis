@@ -453,9 +453,12 @@ class ScanResearchCollector:
             documents = announcements["items"][:1]
             if documents:
                 first = documents[0]
-                documents += [row for row in announcements["items"][1:]
-                              if row["url"] != first["url"]
-                              and row["published_date"][:10] == first["published_date"][:10]][:1]
+                seen_urls = {first["url"]}
+                for row in announcements["items"][1:]:
+                    if (row["url"] not in seen_urls
+                            and row["published_date"][:10] == first["published_date"][:10]):
+                        documents.append(row)
+                        seen_urls.add(row["url"])
             for position, item in enumerate(documents):
                 if position and budget.deadline - time.monotonic() < 0.05:
                     break
@@ -467,7 +470,7 @@ class ScanResearchCollector:
                     document = cached_call(
                         budget, lambda: announcement_excerpt(document_url, code, str(candidate.get("name") or ""),
                                                              **title_args),
-                        f"official_document:{item['url']}:{code}", reserve_for_fallback=False,
+                        f"official_document:{item['url']}:{code}", reserve_for_fallback=position + 1 < len(documents),
                     )
                     if not has_announcement_excerpt(document):
                         item["body_status"] = "empty_excerpt"

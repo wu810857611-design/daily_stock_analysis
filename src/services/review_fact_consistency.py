@@ -78,7 +78,7 @@ _MULTIDAY_RETURN_PREFIX = re.compile(
 _MOMENTUM_WINDOW = re.compile(r"(?<![\dA-Za-z])(?P<days>20|60)\s*(?:个?\s*交易)?\s*$")
 _CLAIMS = {
     "change_pct": rf"(?P<label>日(?:内)?(?:涨跌幅|涨幅|跌幅|涨跌)|日涨|日跌|当日涨跌幅|当日涨幅?|当日跌幅?|(?P<reported>涨跌幅|涨幅?|跌幅?))\s*(?:约|为|达|达到|了|：|:|=)?\s*(?P<number>{_NUMBER})\s*[%％]",
-    "price": rf"(?:快照价|最新价|现价|当前价|收盘价?|收报|收)\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(港元|港币|人民币|元|HKD|CNY)?",
+    "price": rf"(?:快照价|最新价|现价|当前股?价|收盘价?|收报|收)\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(港元|港币|人民币|元|HKD|CNY)?",
     "turnover_rate": rf"换手率?\s*(?:为|约|达|：|:|=)?\s*({_NUMBER})\s*[%％]",
     "amount": rf"成交额\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(亿|万)?\s*(港元|港币|人民币|元|HKD|CNY)?",
     "pe": rf"(?:(?<![A-Za-z])PE(?![A-Za-z])(?:\(TTM\))?|市盈率(?:\(TTM\))?)\s*(?:约|为|：|:|=)?\s*({_NUMBER})",
@@ -142,7 +142,7 @@ def _prose_matches(field: str, expected: float, observed: float, literal: str,
 
 def _relative_range(match: re.Match, prefix: str, suffix: str) -> bool:
     """A distance range with a final percent sign is not an absolute quote."""
-    if not re.search(r"距(?:离)?\s*$", prefix) or not match[0].startswith(("现价", "当前价", "最新价")):
+    if not re.search(r"距(?:离)?\s*$", prefix) or not match[0].startswith(("现价", "当前价", "当前股价", "最新价")):
         return False
     if re.search(r"止损[^，。；;\n]{0,36}$", prefix):
         return False  # Never bypass an explicit stop's plan and currency checks.

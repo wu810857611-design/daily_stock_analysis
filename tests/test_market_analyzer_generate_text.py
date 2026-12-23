@@ -669,6 +669,51 @@ class TestAnalyzerGenerateText:
         if mode.startswith("retry"):
             assert "finish=length" in caplog.text and "retry=True" in caplog.text
 
+    @pytest.mark.parametrize("mode", [
+        "single", "separate", "multiple", "wrong_name", "wrong_code", "duplicate",
+        "missing", "empty", "nested", "filtered", "incomplete", "bad_score", "trailing",
+    ])
+    def test_qwen_singleton_stock_binding(self, mode):
+        analyzer = self._make_analyzer()
+        primary, backup = "openai/qwen4-max", "deepseek/deepseek-flash"
+        analyzer._config_override = SimpleNamespace(
+            litellm_model=primary, litellm_fallback_models=[backup], llm_model_list=[],
+        )
+        row = {"stock_name": "中际旭创（300308）", "sentiment_score": 25, "dashboard": {"test": 1},
+               "analysis_summary": "summary", "trend_prediction": "trend", "operation_advice": "advice"}
+        if mode == "separate":
+            row.update(stock_code="300308", stock_name="中际旭创")
+        if mode == "wrong_name":
+            row.update(stock_name="另一公司（300308）")
+        if mode == "wrong_code":
+            row.update(stock_code="300502")
+        if mode == "missing":
+            row.pop("stock_name")
+        if mode == "incomplete":
+            row.pop("dashboard")
+        if mode == "bad_score":
+            row["sentiment_score"] = "wrong"
+        raw = json.dumps({"multiple": [row, row], "empty": [], "nested": [[row]]}.get(mode, [row]))
+        if mode == "duplicate":
+            raw = raw.replace("{", '{"stock_name":"another",', 1)
+        if mode == "trailing":
+            raw += "{}"
+
+        def reply(content, reason="stop"):
+            return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
+
+        responses = [reply(raw, "content_filter" if mode == "filtered" else "stop"),
+                     reply('{"analysis_summary":"fallback"}')]
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=responses) as dispatch:
+            answer, model, _ = analyzer._call_litellm(
+                "report", {"max_tokens": 8192}, response_validator=analyzer._validate_json_response,
+                audit_context={"stock_code": "300308", "stock_name": "中际旭创"},
+            )
+        valid = mode in ("single", "separate")
+        assert [c.args[0] for c in dispatch.call_args_list] == ([primary] if valid else [primary, backup])
+        assert json.loads(answer) == (row if valid else {"analysis_summary": "fallback"})
+        assert model == (primary if valid else backup)
+
     def test_call_litellm_stream_aggregates_chunks_and_reports_progress(self):
         analyzer = self._make_analyzer()
         analyzer._config_override = SimpleNamespace(
