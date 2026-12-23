@@ -39,6 +39,36 @@ RANKING_FETCH_MAX_WORKERS = 2
 RANKING_FETCH_TIMEOUT_RETRY_DELAY_SECONDS = 0.2
 
 
+def fetch_close_spot_rankings(dataset: str, limit: int, timeout: float):
+    """Bound an independent Sina spot call. This feed lacks an exchange timestamp."""
+    from src.services.research_execution import run_isolated
+
+    indicator = {"sector_rankings": "行业", "concept_rankings": "概念"}[dataset]
+
+    def load():
+        import akshare as ak
+        import math
+
+        frame = ak.stock_sector_spot(indicator=indicator)
+        values = {}
+        for name, pct in frame[["板块", "涨跌幅"]].itertuples(index=False, name=None):
+            if not isinstance(name, str) or not name.strip():
+                continue
+            try:
+                change = float(pct)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(change) and abs(change) <= 100:
+                values[name.strip()] = change
+        ordered = sorted(values.items(), key=lambda item: item[1])
+        if len(ordered) < 2 * limit or ordered[0][1] == ordered[-1][1]:
+            return [], []
+        rows = [{"name": name, "change_pct": pct} for name, pct in ordered]
+        return rows[-limit:][::-1], rows[:limit]
+
+    return run_isolated(load, timeout, network_timeout_seconds=timeout)
+
+
 class MarketHotspotService:
     """Build low-sensitive A-share market/theme context from DSA rankings."""
 

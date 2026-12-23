@@ -8,8 +8,10 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
+from urllib.parse import parse_qs, urlparse
 
 from src.services.market_scan_research import has_announcement_excerpt
+from src.services.research_evidence import announcement_document_url
 
 _NUMBER = r"[+-]?\d+(?:,\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?"
 _VALID_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d+)?")
@@ -19,7 +21,7 @@ _SCALAR = re.compile(
     r"(?:(?P<high>最高(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)上限)"
     r"|(?P<low>最低(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)下限)"
     r"|(?P<average>均价|平均(?:回购|购回|成交)?价(?:格)?))"
-    rf"\s*(?:约为|约|为|是|[:=])?\s*(?P<value>{_NUMBER})\s*(?P<unit>{_PRICE_UNIT})?", re.I,
+    rf"\s*(?:约为|约|为|是|[:=])?\s*(?P<prefix>人民币|CNY|RMB|港币|HKD|USD|美元)?\s*(?P<value>{_NUMBER})\s*(?P<unit>{_PRICE_UNIT})?", re.I,
 )
 _RANGE = re.compile(
     rf"(?:价格(?:区间|范围)?|(?:回购|购回|成交)价(?:格)?(?:区间|范围)?|每股(?:价格?)?"
@@ -29,7 +31,7 @@ _RANGE = re.compile(
 )
 _DATE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]?|(\d{4})-(\d{2})-(\d{2})")
 _SHARES = re.compile(rf"(?:回购|购回)(?:了|股份|股票|公司股份)?\s*({_NUMBER})\s*([万亿]?)股")
-_COST = re.compile(rf"(?:斥资|耗资|(?:回购)?总(?:代价|金额)|回购金额)\s*(?:为|达)?\s*({_NUMBER})\s*([万亿]?)\s*({_CCY})", re.I)
+_COST = re.compile(rf"(?:斥资|耗资|(?:回购)?总(?:代价|金额)|回购金额)\s*(?:为|达)?\s*(?:人民币|CNY|RMB)?\s*({_NUMBER})\s*([万亿]?)\s*({_CCY})", re.I)
 _BUYBACK = re.compile(r"回购|购回")
 _COMPLETION = re.compile(r"(?:完成|实施完毕)(?:股份|股票)?回购|回购[^。；]{0,24}(?:实施结果|实施完成|完成公告|实施完毕)")
 _CUMULATIVE = re.compile(r"(?:截至|截止至?)(?=\s*\d)|累计")
@@ -95,7 +97,10 @@ def _roles(sentence: str):
                 yield "high", match["high"], match["high_unit"] or match["low_unit"], match
             else:
                 role = next(role for role in _ROLES if match[role])
-                yield role, match["value"], match["unit"], match
+                currency, unit = match["prefix"], match["unit"]
+                if currency and unit and _currency(currency) != _currency(unit):
+                    unit = "conflict"
+                yield role, match["value"], unit or currency, match
 
 
 def _execution_sentences(text: str):
@@ -192,13 +197,46 @@ def _issuer_news(title: str, name: str, code: str) -> bool:
         r"连续|累计|再次|已|共|斥资|耗资|合计|以|每股|至|-)*", lead, re.I))
 
 
+def _historical_fill(item, block, candidate):
+    """Admit only a dated execution in a verified issuer PDF, never its plan or totals."""
+    query = block.get("query")
+    code = str(candidate.get("code") or "")
+    if (block.get("evidence_type") != "historical_context_only" or not isinstance(query, Mapping)
+            or query.get("symbol") != code or not re.fullmatch(r"\d{6}", code)
+            or not query.get("org_id") or item.get("source") != "cninfo" or item.get("body_status")
+            or not re.fullmatch(r"[a-f0-9]{64}", str(item.get("document_sha256") or ""))):
+        return
+    try:
+        published = item["published_date"]
+        day = date.fromisoformat(published[:10])
+        link = item["url"]
+        parts = urlparse(link)
+        facts = candidate.get("facts") or {}
+        cutoff = str(facts.get("snapshot_fetched_at") or facts.get("as_of") or "")[:10]
+        if (parts.hostname != "www.cninfo.com.cn" or parts.path != "/new/disclosure/detail"
+                or parse_qs(parts.query).get("orgId") != [query["org_id"]]
+                or announcement_document_url(link, code, published) != item.get("document_source")
+                or not date.fromisoformat(query["from"]) <= day <= date.fromisoformat(query["to"])
+                or day > date.fromisoformat(cutoff)):
+            return
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return
+    body = re.sub(r"\s+", "", _normalize(item["excerpt"]))
+    for sentence in re.split("[。;!?]", body):
+        if (_BUYBACK.search(sentence) and _DATE.search(sentence) and _SHARES.search(sentence)
+                and not (_PLANNED.search(sentence) or _CUMULATIVE.search(sentence)
+                         or _OTHER_SUBJECT.search(sentence) or _COMPLETION.search(sentence))):
+            yield sentence
+
+
 def _evidence_rows(candidate):
     research = candidate.get("research_evidence")
     if not isinstance(research, Mapping):
         return
     code = str(candidate.get("code") or "").removeprefix("HK")
     name = _normalize(candidate.get("name")).strip()
-    for block, official in (("announcements_and_news", False), ("announcements", True)):
+    for block, official in (("announcements_and_news", False), ("announcements", True),
+                            ("historical_announcements", True)):
         data = research.get(block)
         if not isinstance(data, Mapping) or not isinstance(data.get("items"), (list, tuple)):
             continue
@@ -208,6 +246,11 @@ def _evidence_rows(candidate):
             title = _normalize(item.get("title"))
             if official:
                 if not has_announcement_excerpt(item):
+                    continue
+                if block == "historical_announcements":
+                    if _BUYBACK.search(title) and not (_PLANNED.search(title) or _COMPLETION.search(title)):
+                        for fill in _historical_fill(item, data, candidate):
+                            yield True, fill, item["published_date"], True
                     continue
                 body = _normalize(item["excerpt"])
             else:
@@ -222,7 +265,7 @@ def _evidence_rows(candidate):
                                 or re.match(r"(?:\d{1,4}[年月日号,-])+\s*(?:,\s*)?(?:本?公司|本集团)|^(?:本?公司|本集团)", body))):
                     body = ""
             if not _PLANNED.search(title):
-                yield official, title + "\n" + body, str(item.get("published_date") or "")
+                yield official, title + "\n" + body, str(item.get("published_date") or ""), False
 
 
 def _magnitude(match: re.Match) -> float:
@@ -232,7 +275,8 @@ def _magnitude(match: re.Match) -> float:
 
 def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
     observations = defaultdict(lambda: defaultdict(set))
-    for official, text, published in _evidence_rows(candidate):
+    historical = set()
+    for official, text, published, background in _evidence_rows(candidate):
         if not _BUYBACK.search(text):
             continue
         # A completion disclosure covers the whole programme. Its publication
@@ -249,6 +293,10 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
         if not day or len(currencies) != 1:
             continue
         key = day, currencies.pop()
+        if background:
+            if key[1] != "CNY":
+                continue
+            historical.add(key)
         if official:
             # PDF line breaks are layout, not separate execution clauses.
             text = re.sub(r"(?<=[\u3400-\u9fff])\n(?=[\u3400-\u9fff])", "", text).replace("\n", " ")
@@ -267,6 +315,8 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
     rows = []
     for (day, currency), values in sorted(observations.items()):
         row = {"date": day, "currency": currency}
+        if (day, currency) in historical:
+            row["requires_date"] = True
         for role in _ROLES:
             # Resolve competing sources at equal priority conservatively.
             keys = [(role, True), (role, False)]
@@ -339,6 +389,8 @@ def buyback_price_errors(text: str, field: str, records: list[dict], as_of: str 
                         pass
                     else:
                         eligible = [r for r in records if r["date"] == event.isoformat()]
+            if not day:
+                eligible = [r for r in eligible if not r.get("requires_date")]
             if unit and unit != "元":
                 eligible = [r for r in eligible if _currency(unit) == r["currency"]]
             source = eligible[0] if len(eligible) == 1 else {}

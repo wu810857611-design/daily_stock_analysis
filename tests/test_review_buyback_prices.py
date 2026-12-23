@@ -319,3 +319,45 @@ def test_daily_per_share_range_is_checked_without_losing_currency_or_endpoints()
     for wrong in ("14.66元/股至17.8元/股", "14.67至18元", "14.67至17.8港元", "17.8至14.67元"):
         assert check(stock, "12月15日回购价格区间" + wrong)
     assert check(stock, "12月14日回购价格区间14.67至17.8元")
+
+
+def _historical_example():
+    item = {
+        "title": "关于首次回购公司股份的公告", "source": "cninfo", "published_date": "2026-12-15T00:00:00+08:00",
+        "url": "https://www.cninfo.com.cn/new/disclosure/detail?stockCode=300346&orgId=org&announcementId=123&announcementTime=2026-12-15",
+        "document_source": "https://static.cninfo.com.cn/finalpage/2026-12-15/123.PDF",
+        "document_sha256": "a" * 64, "body_excerpt_available": True,
+        "excerpt": "12月1日通过回购方案。2026年12月14日，公司首次回购公司股份20,000股，最高成交价为人民币44.12 元/股，"
+                   "最低成交价为人民币44.06元/股，成交总金额为人民币881,789元（不含交易费用）。",
+    }
+    return {"code": "300346", "name": "南大光电", "price": 47.45, "facts": {"as_of": "2026-12-23"},
+            "research_evidence": {"historical_announcements": {
+                "query": {"symbol": "300346", "org_id": "org", "from": "2026-12-09", "to": "2026-12-19"},
+                "evidence_type": "historical_context_only", "items": [item]}}}
+
+
+def test_historical_execution_is_only_evidence_for_dated_buyback():
+    stock = _historical_example()
+    row, = fact_contract(stock)["buyback_prices"]
+    assert row == {"date": "2026-12-14", "currency": "CNY", "average": pytest.approx(44.08945),
+                   "low": 44.06, "high": 44.12, "requires_date": True}
+    assert not check(stock, "12月14日回购均价44.09元，最高成交价为人民币44.12元，最低成交价44.06元")
+    for claim in ("12月15日回购均价44.09元", "回购均价44.09元", "12月14日回购均价44.09港元",
+                  "12月14日回购最高价人民币44.06元", "12月14日回购最低价44.12元", "当前股价44.09元"):
+        assert check(stock, claim), claim
+
+
+@pytest.mark.parametrize("case", ["code", "date", "org", "document", "plan", "cumulative", "future", "other"])
+def test_unverified_historical_fills_rejected(case):
+    stock = _historical_example()
+    item = stock["research_evidence"]["historical_announcements"]["items"][0]
+    if case == "future":
+        stock["facts"]["as_of"] = "2026-12-13"
+    elif case == "document":
+        item["document_source"] += "x"
+    elif case in ("code", "date", "org"):
+        key = {"code": "stockCode", "date": "announcementTime", "org": "orgId"}[case]
+        item["url"] = item["url"].replace(key + "=", key + "=x")
+    else:
+        item["excerpt"] = item["excerpt"].replace("公司首次", {"plan": "拟", "cumulative": "累计", "other": "子公司"}[case])
+    assert not fact_contract(stock).get("buyback_prices")

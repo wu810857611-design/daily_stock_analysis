@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from api.v1.schemas.history import ReportDetails
 from data_provider.base import DataFetcherManager
@@ -68,6 +68,47 @@ class PipelineRelatedBoardsTestCase(unittest.TestCase):
         pipeline.market_hotspot_service.get_concept_rankings.return_value = ([], [])
         pipeline.fetcher_manager.get_belong_boards.return_value = [{"name": "白酒", "type": "行业"}]
         return pipeline
+
+    def test_today_only_spot_recovery_and_shared_late_primary(self):
+        pipeline = self._close_pipeline()
+        release = threading.Event()
+
+        def blocked(_):
+            release.wait(2)
+            return [{"name": "late"}], []
+
+        pipeline.market_hotspot_service.get_sector_rankings.side_effect = blocked
+        ranking = ([{"name": "强", "change_pct": 2}], [{"name": "弱", "change_pct": -1}])
+        try:
+            with patch("src.core.pipeline.get_market_now") as now, \
+                    patch("src.core.pipeline.fetch_close_spot_rankings", return_value=ranking) as backup:
+                now.return_value.date.return_value = pipeline.close_analysis_date
+                now.return_value.hour = 18
+                for _ in range(2):
+                    outputs = pipeline._start_close_rankings("cn", {"market": "cn"})
+                    for key in ("boards", "concept_boards"):
+                        self.assertEqual(outputs[key].result(1), (*ranking, "sina_spot"))
+                self.assertEqual(backup.call_count, 2)
+                pipeline.market_hotspot_service.get_sector_rankings.assert_called_once()
+                pipeline._close_rankings.clear()
+                now.return_value.date.return_value = date(2026, 12, 1)
+                pipeline._start_close_rankings("cn", {"market": "cn"})["concept_boards"].result(1)
+                self.assertEqual(backup.call_count, 2)
+        finally:
+            release.set()
+
+    def test_spot_rankings_filter_unusable_rows_and_keep_dataset_separate(self):
+        import pandas as pd
+        from src.services.market_hotspot_service import fetch_close_spot_rankings
+        frame = pd.DataFrame({"板块": ["甲", "乙", "丙", "丁", "", "甲", "戊", "己"],
+                              "涨跌幅": [3, 0, -2, 1, 7, 3, float("inf"), "无"]})
+        with patch("src.services.research_execution.run_isolated", side_effect=lambda f, *a, **k: f()), \
+                patch("akshare.stock_sector_spot", return_value=frame) as fetch:
+            top, bottom = fetch_close_spot_rankings("concept_rankings", 2, 1)
+            self.assertEqual([r["name"] for r in top + bottom], ["甲", "丁", "丙", "乙"])
+            fetch.assert_called_once_with(indicator="概念")
+            self.assertEqual(fetch_close_spot_rankings("sector_rankings", 5, 1), ([], []))
+            fetch.assert_called_with(indicator="行业")
 
     def test_close_stalled_rankings_shared_across_stocks_and_no_refetch(self):
         pipeline = self._close_pipeline()

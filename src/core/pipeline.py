@@ -68,7 +68,7 @@ from src.services.daily_market_context import (
 )
 from src.services.social_sentiment_service import SocialSentimentService
 from src.services.intelligence_service import IntelligenceService
-from src.services.market_hotspot_service import MarketHotspotService
+from src.services.market_hotspot_service import MarketHotspotService, fetch_close_spot_rankings
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
@@ -1071,19 +1071,52 @@ class StockAnalysisPipeline:
         return enhanced
 
     def _start_close_rankings(self, market, fundamental_context):
-        """Launch at most two shared ranking requests per A-share close batch."""
+        """Share a single bounded primary/backup race per missing close dataset."""
         service = getattr(self, "market_hotspot_service", None)
         if (market != "cn" or service is None
                 or MarketStructureService._is_unsupported_fundamental_context(fundamental_context)):
             return {}
         loaded = extract_board_detail_fields({"fundamental_context": fundamental_context})
+        now = get_market_now(market)
+        live_close = self.close_analysis_date == now.date() and now.hour >= 15
+        budget = min(float(getattr(self.config, "fundamental_stage_timeout_seconds",
+                                   FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT)),
+                     FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT)
 
-        def resolve(fetch, future, dataset):
-            try:
-                future.set_result(fetch(5))
-            except Exception as exc:
-                logger.warning("收盘排名 %s 失败 %s", dataset, type(exc).__name__)
-                future.set_result(([], []))
+        def launch(fetch, dataset):
+            result = Future()
+            lock = threading.Lock()
+            outstanding = 2 if live_close else 1
+
+            def resolve(source):
+                nonlocal outstanding
+                start = time.monotonic()
+                top, bottom = [], []
+                try:
+                    if source == "sina_spot":
+                        top, bottom = fetch_close_spot_rankings(dataset, 5, budget)
+                    else:
+                        top, bottom = fetch(5)
+                except Exception as exc:
+                    logger.warning("收盘排名 %s %s 失败 %s", dataset, source, type(exc).__name__)
+                with lock:
+                    outstanding -= 1
+                    used = not result.done() and bool(top or bottom or not outstanding)
+                    if used:
+                        result.set_result((top, bottom, source))
+                logger.info("收盘排名 %s %s top=%d bottom=%d used=%s elapsed=%.2fs",
+                            dataset, source, len(top), len(bottom), used, time.monotonic() - start)
+
+            for source in (["primary", "sina_spot"] if live_close else ["primary"]):
+                try:
+                    threading.Thread(target=copy_context().run, args=(resolve, source),
+                                     name=f"close-{dataset}-{source}", daemon=True).start()
+                except RuntimeError:
+                    with lock:
+                        outstanding -= 1
+                        if not outstanding and not result.done():
+                            result.set_result(([], [], "unavailable"))
+            return result
 
         pending = {}
         with self._close_rankings_lock:
@@ -1094,15 +1127,7 @@ class StockAnalysisPipeline:
                 if loaded[dataset] is not None:
                     continue
                 if key not in self._close_rankings:
-                    future = Future()
-                    try:
-                        threading.Thread(
-                            target=copy_context().run, args=(resolve, fetch, future, dataset),
-                            name=f"close-{dataset}", daemon=True,
-                        ).start()
-                    except RuntimeError:
-                        future.set_result(([], []))
-                    self._close_rankings[key] = future
+                    self._close_rankings[key] = launch(fetch, dataset)
                 pending[key] = self._close_rankings[key]
         return pending
 
@@ -1148,14 +1173,14 @@ class StockAnalysisPipeline:
                 wait(rankings.values(), timeout=max(0, deadline - time.monotonic() - min(0.2, timeout / 5)))
             for key, future in rankings.items():
                 if future.done():
-                    top, bottom = future.result()
+                    top, bottom, source = future.result()
                 else:
                     logger.warning("[%s] 收盘排名 %s 等待超时，保留已取板块", code, key)
-                    top, bottom = [], []
+                    top, bottom, source = [], [], "timeout"
                 # Preload even an empty result to suppress another per-stock fetch.
                 inputs[key] = {
-                    "status": "ok" if top and bottom else "partial",
-                    "data": {"top": top, "bottom": bottom, "fetch_attempted": True},
+                    "status": "ok" if top and bottom and source == "primary" else "partial",
+                    "data": {"top": top, "bottom": bottom, "fetch_attempted": True, "provider": source},
                 }
                 if key == "concept_boards" and (top or bottom) and key not in enriched:
                     enriched = {**enriched, key: inputs[key]}
