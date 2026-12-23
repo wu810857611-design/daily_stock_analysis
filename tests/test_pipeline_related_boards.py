@@ -55,6 +55,66 @@ class PipelineRelatedBoardsTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         DataFetcherManager.clear_concept_rankings_cache_for_tests()
 
+    def _close_pipeline(self):
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.close_analysis_date = date(2026, 11, 30)
+        pipeline.config = SimpleNamespace(fundamental_stage_timeout_seconds=0.3)
+        pipeline._close_market_context_slots = threading.BoundedSemaphore(2)
+        pipeline._close_rankings_lock = threading.Lock()
+        pipeline._close_rankings = {}
+        pipeline.fetcher_manager = MagicMock()
+        pipeline.market_hotspot_service = MagicMock()
+        pipeline.market_hotspot_service.get_sector_rankings.return_value = ([{"name": "白酒"}], [])
+        pipeline.market_hotspot_service.get_concept_rankings.return_value = ([], [])
+        pipeline.fetcher_manager.get_belong_boards.return_value = [{"name": "白酒", "type": "行业"}]
+        return pipeline
+
+    def test_close_stalled_rankings_shared_across_stocks_and_no_refetch(self):
+        pipeline = self._close_pipeline()
+        release = threading.Event()
+
+        def stalled(_):
+            release.wait(3)
+            return [], []
+
+        pipeline.market_hotspot_service.get_concept_rankings.side_effect = stalled
+        base = {"market": "cn", "boards": {"status": "failed"}}
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                outcomes = list(pool.map(lambda code: pipeline._enrich_market_context(
+                    code=code, stock_name="案例", market="cn", fundamental_context=base,
+                    trade_date=pipeline.close_analysis_date, market_phase_summary=None,
+                ), ["600519", "600094"]))
+            for enriched, structure in outcomes:
+                self.assertEqual(enriched["belong_boards"][0]["name"], "白酒")
+                self.assertEqual(enriched["boards"]["status"], "failed")
+                self.assertIsNotNone(structure)
+                self.assertIn("白酒", str(structure))
+            pipeline.market_hotspot_service.get_concept_rankings.assert_called_once()
+            pipeline.market_hotspot_service.get_sector_rankings.assert_called_once()
+            pipeline.fetcher_manager.get_concept_rankings.assert_not_called()
+            pipeline.fetcher_manager.get_sector_rankings.assert_not_called()
+            self.assertNotIn("belong_boards", base)
+        finally:
+            release.set()
+
+    def test_close_preserves_membership_if_structure_exceeds_deadline(self):
+        pipeline = self._close_pipeline()
+        release = threading.Event()
+        pipeline._build_market_structure_context = lambda **kw: release.wait(3)
+        base = {"market": "cn", "boards": {"status": "ok", "data": {"top": [{"name": "已有"}]}}}
+        try:
+            enriched, structure = pipeline._enrich_market_context(
+                code="600519", stock_name="案例", market="cn", fundamental_context=base,
+                trade_date=pipeline.close_analysis_date, market_phase_summary=None,
+            )
+            self.assertIsNone(structure)
+            self.assertEqual(enriched["belong_boards"][0]["name"], "白酒")
+            pipeline.market_hotspot_service.get_sector_rankings.assert_not_called()
+            self.assertNotIn("belong_boards", base)
+        finally:
+            release.set()
+
     def test_stalled_close_board_query_releases_the_stock_worker(self) -> None:
         pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
         pipeline.close_analysis_date = date(2026, 11, 30)

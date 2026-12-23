@@ -48,7 +48,7 @@ def news_error():
 def configured(monkeypatch):
     import akshare as ak
     import src.services.alphasift_service as alpha
-    monkeypatch.setattr("src.services.market_scan_research.rss_headlines", lambda *_: [])
+    monkeypatch.setattr("src.services.scan_news_fallbacks.rss_headlines", lambda *_: [])
     service = SearchService(searxng_public_instances_enabled=False)
     service._providers = [Provider("Fixture", no_news)]
     monkeypatch.setattr(alpha, "_get_dsa_search_service", lambda: service)
@@ -81,6 +81,22 @@ def configured(monkeypatch):
                 "query": {"symbol": code, "coverage": "latest_page_sample"}}
     monkeypatch.setattr("src.services.market_scan_research.cninfo_announcement_index", index)
     return ak, service
+
+
+@pytest.fixture
+def isolated_sources(configured, monkeypatch):
+    """Allow for fork and cleanup across several real isolated calls on loaded runners.
+
+    These cases verify recovered evidence. The deadline and process cleanup tests
+    continue to exercise the original short budgets.
+    """
+    from src.config import get_config
+
+    config = get_config()
+    config.fundamental_stage_timeout_seconds = 2.0
+    config.fundamental_fetch_timeout_seconds = 0.5
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    return configured
 
 
 CANDIDATE = {"code": "603259", "name": "药明康德", "pe": 12,
@@ -293,7 +309,7 @@ def test_fresh_cache_age_cannot_revive_stale_valuation_data(configured, monkeypa
     assert not any(e["result"] == "cache_hit" and "stock_value_em" in e["provider"] for e in result["diagnostics"])
 
 
-def test_hk_info_timeout_does_not_discard_available_financial_statements(configured, monkeypatch):
+def test_hk_info_timeout_does_not_discard_available_financial_statements(isolated_sources, monkeypatch):
     ticker = SimpleNamespace(get_info=hanging,
         quarterly_income_stmt=pd.DataFrame({pd.Timestamp("2026-06-30"): {"Total Revenue": 100, "Net Income": 20}}),
         quarterly_cashflow=pd.DataFrame({pd.Timestamp("2026-03-31"): {"Operating Cash Flow": 30}}))
@@ -318,16 +334,8 @@ def test_hk_scanner_does_not_invent_profit_from_quarterly_revenue_and_ttm_margin
     assert report["net_profit_parent"] is None
 
 
-def test_stale_valuation_advances_to_baidu_and_rejects_future_records(configured, monkeypatch):
-    from src.config import get_config
-
-    ak, _ = configured
-    # This test exercises date admission across three isolated provider calls.
-    # The dedicated deadline tests exercise budget exhaustion separately.
-    config = get_config()
-    config.fundamental_stage_timeout_seconds = 2.0
-    config.fundamental_fetch_timeout_seconds = 0.5
-    monkeypatch.setattr("src.config.get_config", lambda: config)
+def test_stale_valuation_advances_to_baidu_and_rejects_future_records(isolated_sources, monkeypatch):
+    ak, _ = isolated_sources
     instant = datetime(2026, 11, 13, 0, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
 
     class FixedDateTime(datetime):
@@ -957,16 +965,18 @@ def test_conflicting_exact_issuer_is_not_bypassed_by_map_fallback(configured, mo
      "同行维信诺（002387）发布公告。芯瑞达（002983）午后涨停。", True),
 ])
 def test_market_scan_roundup_mentions_do_not_fill_direct_news(
-    configured, monkeypatch, code, name, title, snippet, direct,
+    isolated_sources, monkeypatch, code, name, title, snippet, direct,
 ):
-    ak, service = configured
+    ak, service = isolated_sources
     service._providers = [Provider("Failed", news_error)]
     monkeypatch.setattr(ak, "stock_news_em", lambda **kwargs: pd.DataFrame([{
         "新闻标题": title, "新闻内容": snippet, "新闻链接": "https://finance.eastmoney.com/a/test.html",
         "文章来源": "测试媒体", "发布时间": (datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=1)).isoformat(),
     }]))
-    result = ScanResearchCollector(2)({"code": code, "name": name})
+    result = ScanResearchCollector(6)({"code": code, "name": name})
     news = result["announcements_and_news"]
+    assert news["fallback_diagnostics"]["Eastmoney"]["received"] == 1
+    assert news["fallback_diagnostics"]["Eastmoney"]["admitted"] == int(direct)
     assert news["fallback_status"] == ("partial" if direct else "no_results")
     assert ("news" not in result["missing_fields"]) is direct
     assert bool(news["items"]) is direct
@@ -989,7 +999,7 @@ def test_secondary_issuer_headlines_after_empty_eastmoney(configured, monkeypatc
             item("药明康德公布分红计划", now + timedelta(minutes=10), "two"),
             item("其他公司发布季报", now - timedelta(hours=1), "three"),
         ]
-    monkeypatch.setattr("src.services.market_scan_research.rss_headlines", feed)
+    monkeypatch.setattr("src.services.scan_news_fallbacks.rss_headlines", feed)
     result = ScanResearchCollector(2)(CANDIDATE)
     news = result["announcements_and_news"]
     assert [item["title"] for item in news["items"]] == ["药明康德发布季度业绩"]
@@ -1239,7 +1249,7 @@ def test_prefer_matching_meeting_resolution_only(configured, monkeypatch):
 
 
 @pytest.mark.parametrize("same_day", [True, False])
-def test_document_failure_can_use_only_a_separate_same_day_filing(configured, monkeypatch, same_day):
+def test_document_failure_can_use_only_a_separate_same_day_filing(isolated_sources, monkeypatch, same_day):
     from src.services import market_scan_research as research
     from src.services.research_evidence import AnnouncementEvidenceError
 

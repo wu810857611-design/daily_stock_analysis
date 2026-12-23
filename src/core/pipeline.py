@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -31,6 +31,7 @@ from data_provider.base import is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import (
     GeminiAnalyzer,
+    mark_unverified_news,
     AnalysisResult,
     fill_price_position_if_needed,
     normalize_chip_structure_availability,
@@ -49,6 +50,7 @@ from src.report_language import (
     normalize_report_language,
 )
 from src.search_service import SearchService
+from src.services.scan_news_fallbacks import fetch_close_news
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
@@ -89,6 +91,7 @@ from src.services.decision_signal_extractor import (
 )
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.enums import ReportType
+from src.utils.data_processing import extract_board_detail_fields
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
     build_market_phase_context,
@@ -249,6 +252,8 @@ class StockAnalysisPipeline:
         self._concept_rankings_cache_lock = threading.Lock()
         self._concept_rankings_cache: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         self._close_market_context_slots = threading.BoundedSemaphore(self.max_workers)
+        self._close_rankings_lock = threading.Lock()
+        self._close_rankings: Dict[str, Future] = {}
         
         # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）
         try:
@@ -591,51 +596,13 @@ class StockAnalysisPipeline:
                 )
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
-            news_context = None
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
                 market=market or "cn",
             )
-            news_result_count: Optional[int] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
-                logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
-
-                # 使用多维度搜索（最多5次搜索）
-                intel_results = self.search_service.search_comprehensive_intel(
-                    stock_code=code,
-                    stock_name=stock_name,
-                    max_searches=5
-                )
-
-                # 格式化情报报告
-                if intel_results:
-                    news_context = self.search_service.format_intel_report(intel_results, stock_name)
-                    total_results = sum(
-                        len(r.results) for r in intel_results.values() if r.success
-                    )
-                    news_result_count = total_results
-                    logger.info(f"{stock_name}({code}) 情报搜索完成: 共 {total_results} 条结果")
-                    logger.debug(f"{stock_name}({code}) 情报搜索结果:\n{news_context}")
-
-                    # 保存新闻情报到数据库（用于后续复盘与查询）
-                    try:
-                        query_context = self._build_query_context(query_id=query_id)
-                        for dim_name, response in intel_results.items():
-                            if response and response.success and response.results:
-                                self.db.save_news_intel(
-                                    code=code,
-                                    name=stock_name,
-                                    dimension=dim_name,
-                                    query=response.query,
-                                    response=response,
-                                    query_context=query_context
-                                )
-                    except Exception as e:
-                        logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
-            else:
-                logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+            news_context, news_result_count = self._collect_stock_news(code, stock_name, market, query_id)
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
@@ -821,6 +788,8 @@ class StockAnalysisPipeline:
                 result.market_phase_summary = market_phase_summary
                 if getattr(self, "close_analysis_date", None):
                     result.close_analysis_date = self.close_analysis_date.isoformat()
+                    if not news_context:
+                        mark_unverified_news(result)
                 result.analysis_context_pack_overview = analysis_context_pack_overview
                 self._refresh_decision_action_for_final_result(
                     result,
@@ -1101,21 +1070,56 @@ class StockAnalysisPipeline:
 
         return enhanced
 
+    def _start_close_rankings(self, market, fundamental_context):
+        """Launch at most two shared ranking requests per A-share close batch."""
+        service = getattr(self, "market_hotspot_service", None)
+        if (market != "cn" or service is None
+                or MarketStructureService._is_unsupported_fundamental_context(fundamental_context)):
+            return {}
+        loaded = extract_board_detail_fields({"fundamental_context": fundamental_context})
+
+        def resolve(fetch, future, dataset):
+            try:
+                future.set_result(fetch(5))
+            except Exception as exc:
+                logger.warning("收盘排名 %s 失败 %s", dataset, type(exc).__name__)
+                future.set_result(([], []))
+
+        pending = {}
+        with self._close_rankings_lock:
+            for key, dataset, fetch in (
+                ("boards", "sector_rankings", service.get_sector_rankings),
+                ("concept_boards", "concept_rankings", service.get_concept_rankings),
+            ):
+                if loaded[dataset] is not None:
+                    continue
+                if key not in self._close_rankings:
+                    future = Future()
+                    try:
+                        threading.Thread(
+                            target=copy_context().run, args=(resolve, fetch, future, dataset),
+                            name=f"close-{dataset}", daemon=True,
+                        ).start()
+                    except RuntimeError:
+                        future.set_result(([], []))
+                    self._close_rankings[key] = future
+                pending[key] = self._close_rankings[key]
+        return pending
+
     def _enrich_market_context(
         self, *, code: str, stock_name: str, market: str, fundamental_context: Dict[str, Any],
         trade_date: Any, market_phase_summary: Optional[Dict[str, Any]],
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         """Keep optional post-close market evidence off the stock worker's critical path."""
-        def enrich():
-            enriched = self._attach_belong_boards_to_fundamental_context(code, fundamental_context)
-            structure = self._build_market_structure_context(
+        def structure(enriched):
+            return self._build_market_structure_context(
                 code=code, stock_name=stock_name, market=market, fundamental_context=enriched,
                 trade_date=trade_date, market_phase_summary=market_phase_summary,
             )
-            return enriched, structure
 
         if not getattr(self, "close_analysis_date", None):
-            return enrich()
+            enriched = self._attach_belong_boards_to_fundamental_context(code, fundamental_context)
+            return enriched, structure(enriched)
 
         timeout = min(
             float(getattr(self.config, "fundamental_stage_timeout_seconds",
@@ -1126,6 +1130,36 @@ class StockAnalysisPipeline:
         if timeout <= 0 or not slots.acquire(blocking=False):
             logger.warning("[%s] 收盘附加行情证据跳过：预算不足或在途查询已满", code)
             return fundamental_context, None
+
+        deadline = time.monotonic() + timeout
+        partial: Future = Future()
+
+        def enrich():
+            rankings = self._start_close_rankings(market, fundamental_context)
+            enriched = self._attach_belong_boards_to_fundamental_context(
+                code, fundamental_context, include_rankings=False,
+            )
+            # No later stage writes to this snapshot, even after the outer deadline.
+            partial.set_result(enriched)
+            if time.monotonic() >= deadline:
+                return enriched, None
+            inputs = dict(enriched)
+            if rankings:
+                wait(rankings.values(), timeout=max(0, deadline - time.monotonic() - min(0.2, timeout / 5)))
+            for key, future in rankings.items():
+                if future.done():
+                    top, bottom = future.result()
+                else:
+                    logger.warning("[%s] 收盘排名 %s 等待超时，保留已取板块", code, key)
+                    top, bottom = [], []
+                # Preload even an empty result to suppress another per-stock fetch.
+                inputs[key] = {
+                    "status": "ok" if top and bottom else "partial",
+                    "data": {"top": top, "bottom": bottom, "fetch_attempted": True},
+                }
+                if key == "concept_boards" and (top or bottom) and key not in enriched:
+                    enriched = {**enriched, key: inputs[key]}
+            return enriched, structure(inputs)
 
         outcome: Future = Future()
         context = copy_context()
@@ -1147,10 +1181,12 @@ class StockAnalysisPipeline:
             logger.warning("[%s] 收盘附加行情证据线程无法启动", code, exc_info=True)
             return fundamental_context, None
         try:
-            result = outcome.result(timeout=timeout)
+            result = outcome.result(timeout=max(0, deadline - time.monotonic()))
         except Exception as exc:
-            logger.warning("[%s] 收盘附加行情证据降级：%s", code, type(exc).__name__)
-            return fundamental_context, None
+            saved = partial.result() if partial.done() else fundamental_context
+            logger.warning("[%s] 收盘附加行情证据降级：%s，保留板块 %d 条",
+                           code, type(exc).__name__, len(saved.get("belong_boards") or []))
+            return saved, None
         logger.info("[%s] 收盘附加行情证据完成", code)
         return result
 
@@ -1158,6 +1194,7 @@ class StockAnalysisPipeline:
         self,
         code: str,
         fundamental_context: Optional[Dict[str, Any]],
+        *, include_rankings: bool = True,
     ) -> Dict[str, Any]:
         """
         Attach A-share board membership as a top-level supplemental field.
@@ -1181,7 +1218,8 @@ class StockAnalysisPipeline:
         existing_board_list = list(existing_boards) if isinstance(existing_boards, list) else None
         if existing_board_list:
             enriched_context["belong_boards"] = existing_board_list
-            self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
+            if include_rankings:
+                self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
             return enriched_context
 
         boards_block = enriched_context.get("boards")
@@ -1210,7 +1248,8 @@ class StockAnalysisPipeline:
             logger.debug("%s attach belong_boards failed (fail-open): %s", code, e)
 
         enriched_context["belong_boards"] = boards or existing_board_list or []
-        self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
+        if include_rankings:
+            self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
         return enriched_context
 
     def _attach_concept_rankings_to_fundamental_context(
@@ -2795,6 +2834,58 @@ class StockAnalysisPipeline:
                 )
             except Exception as exc:
                 logger.warning("回写通知诊断快照失败（fail-open）: %s", exc)
+
+    def _collect_stock_news(self, code, stock_name, market, query_id):
+        """Keep unsupported searches and empty reports out of close evidence."""
+        close_date = getattr(self, "close_analysis_date", None)
+        results, context, count = {}, None, None
+        if self.search_service is not None and self.search_service.is_available:
+            try:
+                results = self.search_service.search_comprehensive_intel(
+                    stock_code=code, stock_name=stock_name, max_searches=5,
+                ) or {}
+                if results:
+                    count = sum(len(r.results) for r in results.values() if r and r.success)
+                    if count or not close_date:
+                        context = self.search_service.format_intel_report(results, stock_name)
+            except Exception as exc:
+                if not close_date:
+                    raise
+                logger.warning("[%s] 收盘情报检索失败 %s", code, type(exc).__name__)
+        if close_date and not context:
+            count = 0
+            now = get_market_now(market)
+            if market in ("cn", "hk") and close_date == now.date():
+                try:
+                    days = max(1, int(self.config.get_effective_news_window_days()))
+                    response = fetch_close_news(
+                        code, stock_name, now, days, float(self.config.news_intel_fetch_timeout_sec),
+                    )
+                    if response and response.results:
+                        results = {"latest_news": response}
+                        count = len(response.results)
+                        lines = [f"个股新闻线索（{response.provider}），正文未独立核实。"]
+                        for item in response.results:
+                            quality = "摘要" if item.snippet.strip() else "仅标题，未核实正文"
+                            lines.append(f"[{quality}] {item.to_text()}\n{item.url}")
+                        context = "\n".join(lines)
+                except Exception as exc:
+                    logger.warning("[%s] 收盘新闻补查失败 %s", code, type(exc).__name__)
+            if not context:
+                logger.warning("[%s] 收盘新闻未核实，未取得可用检索结果", code)
+        if results and count:
+            try:
+                query_context = self._build_query_context(query_id=query_id)
+                for dimension, response in results.items():
+                    if response and response.success and response.results:
+                        self.db.save_news_intel(
+                            code=code, name=stock_name, dimension=dimension, query=response.query,
+                            response=response, query_context=query_context,
+                        )
+            except Exception as exc:
+                logger.warning("[%s] 保存新闻情报失败 %s", code, type(exc).__name__)
+        logger.info("%s(%s) 情报搜索完成: 共 %s 条结果", stock_name, code, count if count is not None else "未知")
+        return context, count
 
     def _load_persisted_intelligence_context(
         self,

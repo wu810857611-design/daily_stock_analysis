@@ -4,7 +4,7 @@
 import os
 import sys
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +19,7 @@ ensure_litellm_stub()
 from src.analyzer import AnalysisResult
 from src.core.pipeline import StockAnalysisPipeline
 from src.enums import ReportType
+from src.search_service import SearchResponse, SearchResult
 from src.services.run_diagnostics import activate_run_diagnostic_context, current_diagnostic_snapshot, reset_run_diagnostic_context
 
 
@@ -343,6 +344,79 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
             query_id="q-agent-no-chip",
         )
         self.assertIsNone(artifacts_without_chip.chip_data)
+
+    def test_close_news_fallback_reaches_analysis_and_history(self):
+        now = datetime.fromisoformat("2026-03-26T18:00:00+08:00")
+        for mode in ("disabled", "exception", "empty", "no_evidence"):
+            with self.subTest(mode=mode):
+                pipeline = _make_pipeline()
+                pipeline.close_analysis_date = now.date()
+                pipeline.config.get_effective_news_window_days = lambda: 2
+                pipeline.config.news_intel_fetch_timeout_sec = 8
+                pipeline._enrich_market_context = lambda **kw: (kw["fundamental_context"], None)
+                pipeline._load_persisted_intelligence_context = lambda **kw: None
+                pipeline.search_service.is_available = mode != "disabled"
+                search = pipeline.search_service.search_comprehensive_intel
+                if mode == "exception":
+                    search.side_effect = RuntimeError("unavailable")
+                else:
+                    search.return_value = {"news": SearchResponse("q", [], "empty")}
+                model = pipeline.analyzer.analyze.return_value
+                model.news_summary = "消息真空"
+                model.dashboard = {"intelligence": {"latest_news": "无重大利空", "risk_alerts": ["均线风险"]},
+                                   "battle_plan": {"action_checklist": ["✅ 无重大利空", "技术面"]}}
+
+                def article(offset, slug, title="贵州茅台发布年度业绩"):
+                    return SearchResult(title, "", f"https://news.google.com/rss/articles/{slug}",
+                                        "财经日报", (now + timedelta(hours=offset)).isoformat())
+
+                rows = [article(-48, "stale"), article(1, "future"), article(-1, "other", "其他公司发布业绩")]
+                if mode != "no_evidence":
+                    rows.extend([article(-1, "recent"), article(-1, "recent")])
+                with patch("src.core.pipeline.get_market_now", return_value=now), \
+                        patch("src.services.scan_news_fallbacks.run_isolated", side_effect=lambda f, t: f()), \
+                        patch("src.services.scan_news_fallbacks.eastmoney_news", side_effect=TimeoutError), \
+                        patch("src.services.scan_news_fallbacks.rss_headlines", return_value=rows), \
+                        patch("src.core.pipeline.build_market_phase_context",
+                              return_value=SimpleNamespace(to_dict=_phase_payload)):
+                    result = pipeline.analyze_stock("600519", ReportType.SIMPLE, "close", current_time=now)
+                self.assertIsNotNone(result)
+                saved = pipeline.db.save_analysis_history.call_args.kwargs
+                context = saved["news_content"]
+                self.assertEqual(saved["context_snapshot"]["news_result_count"], int(mode != "no_evidence"))
+                if mode == "no_evidence":
+                    self.assertIsNone(context)
+                    self.assertFalse(result.search_performed)
+                    self.assertIn("新闻未核实", result.news_summary)
+                    self.assertEqual(result.dashboard["intelligence"]["latest_news"], result.news_summary)
+                    self.assertEqual(result.dashboard["intelligence"]["risk_alerts"], ["均线风险"])
+                    self.assertNotIn("无重大利空", str(result.dashboard))
+                    pipeline.db.save_news_intel.assert_not_called()
+                else:
+                    self.assertIn("仅标题", context)
+                    self.assertIn("2026-03-26", context)
+                    self.assertEqual(context.count("/recent"), 1)
+                    self.assertEqual(context, pipeline.analyzer.analyze.call_args.kwargs["news_context"])
+                    self.assertEqual(pipeline.db.save_news_intel.call_args.kwargs["response"].provider, "GoogleNewsRSS")
+
+    def test_close_news_does_not_query_live_sources_for_replay_or_duplicate_search(self):
+        pipeline = _make_pipeline()
+        now = datetime.fromisoformat("2026-03-26T18:00:00+08:00")
+        pipeline.config.get_effective_news_window_days = lambda: 2
+        pipeline.config.news_intel_fetch_timeout_sec = 8
+        with patch("src.core.pipeline.get_market_now", return_value=now), \
+                patch("src.core.pipeline.fetch_close_news") as fallback:
+            for target in (None, now.date() - timedelta(days=1)):
+                pipeline.close_analysis_date = target
+                self.assertIsNone(pipeline._collect_stock_news("600519", "贵州茅台", "cn", "q")[0])
+            pipeline.close_analysis_date = now.date()
+            pipeline.search_service.is_available = True
+            pipeline.search_service.search_comprehensive_intel.return_value = {
+                "news": SearchResponse("issuer", [SearchResult("title", "body", "link", "paper")], "primary"),
+            }
+            pipeline.search_service.format_intel_report.return_value = "report"
+            self.assertEqual(pipeline._collect_stock_news("600519", "贵州茅台", "cn", "q"), ("report", 1))
+            fallback.assert_not_called()
 
     def test_legacy_pipeline_passes_market_phase_context_to_analyzer_only(self):
         pipeline = _make_pipeline(agent_mode=False, save_context_snapshot=True)
