@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from src.services.market_scan_research import has_announcement_excerpt
@@ -298,6 +298,10 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 if (not disclosed or any(tuple(map(int, parts)) != (day.year, day.month, day.day)
                                          for parts in disclosed)):
                     continue
+                for reason in re.finditer(
+                    rf"{re.escape(name)}因(?:成为)?日(涨|跌)幅达到?(\d+(?:\.\d+)?)%的前\d+只证券上榜", snippet,
+                ):
+                    records.setdefault(("listing_" + reason[1], day), set()).add(float(reason[2]))
                 # Parse the issuer-led closing sentence, never unrelated
                 # numbers elsewhere in a multi-issuer story.
                 for row in re.finditer(
@@ -330,6 +334,8 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                         else:
                             continue
                         records.setdefault((kind, day), set()).add(value)
+                        if kind == "change_pct":
+                            records.setdefault(("closing_change", day), set()).add(value)
                 continue
             if amounts:
                 records.setdefault((field, day), set()).update(amounts)
@@ -344,17 +350,31 @@ _FOREIGN = re.compile(r"同行|行业|同业|板块|市场整体|另一|其他�
 _REPORT = re.compile(r"新闻|报道|媒体|龙虎榜|东方财富|Choice数据|交易公开信息", re.I)
 
 
+_LISTING_REASON = re.compile(
+    r"(?:因(?:成为)?)?日[涨跌]幅达到?\s*\d+(?:\.\d+)?\s*[%％](?:的前\d+只证券)?(?:登上?|上)(?:龙虎榜|榜)"
+)
+
+
 def _closing_summary_label(field: str, prefix: str, match: re.Match,
                            candidate: Mapping[str, Any], records: dict) -> bool:
     """Short labels (收, 涨, 换手) are meaningful only inside a session summary."""
     if not re.fullmatch(r"\d{6}", str(candidate.get("code") or "")):
         return False
     clause = re.split(r"[。！？；;\n]", prefix)[-1]
+    if field not in candidate and not any(k == field for k, _ in records):
+        return False
+    # A full daily label following an ISO date must behave like 月/日.
+    # Keep ambiguous single characters (收、涨、跌) scoped to news.
+    if (field == "price" and match[0].startswith(("收盘价", "收报", "收盘"))
+            or field == "change_pct" and match["reported"] in {"涨跌幅", "涨幅", "跌幅"}):
+        if re.search(r"(?:前一|上一|上个|前|昨|上周|上月|去年|目标|预计|预测)$", clause):
+            return False
+        if (_SESSION_DATE.search(clause) or _CURRENT.search(clause) or not clause.strip()
+                or re.search(r"(?:当日|当天|该股|本股)$", clause)):
+            return True
     if not _SESSION_DATE.search(clause) or not _REPORT.search(clause):
         return False
     if field == "price" and (not match[2] or prefix.endswith(("营", "回", "净"))):
-        return False
-    if field not in candidate and not any(k == field for k, _ in records):
         return False
     if field == "turnover_rate" and clause.endswith("后"):
         return False  # A subsequent period is not the session being reported.
@@ -423,14 +443,17 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
                 day = day.replace(year=day.year - 1)
     except (ValueError, OverflowError):
         return set()
-    if day == current:
+    if day == current and not field.startswith("listing_"):
         return None
     if day > current:
         return set()
     if field == "change_pct":
         attribution = clause + re.split(r"[。！？；;\n]", suffix, maxsplit=1)[0]
-        if not _REPORT.search(attribution) or re.search(r"(?:涨跌幅|涨幅|跌幅|涨|跌)[+-]?[\d.]+[%％]", scope):
+        scope = _LISTING_REASON.sub("", scope)
+        if re.search(r"(?:涨跌幅|涨幅|跌幅|涨|跌)[+-]?[\d.]+[%％]", scope):
             return set()
+        if not _REPORT.search(attribution):
+            return set(records.get(("closing_change", day), ()))
     if field == "amount" and "成交额" in scope:
         return set()
     values = set(records.get((field, day), ()))
@@ -532,12 +555,31 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                 # Explicit live price labels and momentum windows never
                 # inherit a historical date from earlier text.
                 sourced = None
+                metric = field
+                if field == "change_pct" and _LISTING_REASON.match(text, match.start()):
+                    metric = "listing_" + match["label"][1]
                 if not momentum_field and (field != "price" or closing_price):
                     sourced = _dated_values(
-                        field, prefix, dated, cutoff, text[match.end():match.end() + 52],
+                        metric, prefix, dated, cutoff, text[match.end():match.end() + 52],
                         code=str(candidate.get("code") or ""),
                         same_day=field == "change_pct" and match.group("label").startswith("当日"),
                     )
+                if metric != field:
+                    if sourced != {value}:
+                        errors.append({"field": "listing_threshold", "error": "unsupported_listing_threshold",
+                                       "claim": match[0], **context})
+                    continue
+                if closing_price and sourced is None and isinstance(facts, Mapping):
+                    stamp = str(facts.get("snapshot_fetched_at") or "")
+                    if re.fullmatch(r"\d{6}", str(candidate.get("code", ""))) and "T" in stamp:
+                        try:
+                            captured = datetime.fromisoformat(stamp)
+                            if captured.tzinfo:
+                                captured = captured.astimezone(timezone(timedelta(hours=8)))
+                            if captured.hour < 15:
+                                sourced = set()  # A live quote cannot prove today's close.
+                        except ValueError:
+                            sourced = set()
                 if sourced is not None and len(sourced) != 1:
                     errors.append({"field": field, "error": "unsupported_dated_claim",
                                    "claim": match.group(0), **context})

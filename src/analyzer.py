@@ -3138,9 +3138,15 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
             expected = name.strip().replace("（", "(").replace("）", ")")
             codes = {code, code.removeprefix("HK")}
             identifiers = [row[k] for k in ("code", "stock_code", "symbol", "ticker") if k in row]
+            # A/H suffixes may qualify the name but never replace the code.
+            # Keep the canonical name literal, including any existing suffix.
+            share_class = "H" if code.startswith("HK") else "A"
+            bound_name = rf"{re.escape(expected)}(?:\s*(?:{share_class}股?|\({share_class}股?\)))?"
+            inline = rf"{bound_name}\s*\(\s*(?:{'|'.join(sorted(codes))})\s*\)"
             checks = {
                 "code": all(isinstance(v, str) and v in codes for v in identifiers),
-                "name_binding": label in {f"{expected}({c})" for c in codes} or (bool(identifiers) and label == expected),
+                "name_binding": bool(re.fullmatch(inline, label) or
+                                     (identifiers and re.fullmatch(bound_name, label))),
                 "dashboard": isinstance(row.get("dashboard"), dict) and bool(row["dashboard"]),
                 "sentiment_score": (not isinstance(row.get("sentiment_score"), bool)
                                     and re.fullmatch(r"(?:[0-9]{1,2}|100)", str(row.get("sentiment_score"))) is not None),
@@ -3339,6 +3345,15 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
                         "Keep all required fields and nest them as specified. Use concise strings, "
                         "no pretty printing or duplicate commentary, and finish the object within budget."
                     )
+                    identity = audit_context or {}
+                    symbol, issuer = identity.get("stock_code"), identity.get("stock_name")
+                    if (isinstance(symbol, str) and re.fullmatch(r"(?:HK[0-9]{5}|[0-9]{6})", symbol)
+                            and isinstance(issuer, str) and issuer.strip()):
+                        label = json.dumps(f"{issuer.strip()}({symbol})", ensure_ascii=False)
+                        call_kwargs["messages"][1]["content"] += (
+                            f"\nSet stock_name exactly to {label} and stock_code to the string \"{symbol}\". "
+                            "Do not substitute another listing of the same company."
+                        )
                     temperature = 0.1
                 call_kwargs = apply_litellm_generation_params(
                     call_kwargs,

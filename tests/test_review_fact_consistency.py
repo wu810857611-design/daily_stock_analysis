@@ -802,3 +802,34 @@ def test_announcement_pb_must_match_issuer_date_and_subject_separately():
     assert errors(claim)
     item["excerpt"] = item["excerpt"].split("明显")[0].replace("603955", "603956")
     assert errors(claim) and "announcement_pb" not in fact_contract(candidate)
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-25", "2026年12月25日", "12月25日", "2026/12/25", "今日"])
+def test_explicit_session_labels_and_listing_threshold(stamp):
+    news = {"published_date": "2026-12-24", "title": "恒工精密301261龙虎榜数据12-24)",
+            "snippet": "交易所2026年12月24日公布的交易公开信息显示，恒工精密因成为日涨幅达到15%的前5只证券上榜。"
+                       "恒工精密当日收报88.2元，涨跌幅20.00%，成交额7.42亿。"}
+    stock = {"code": "301261", "name": "恒工精密", "price": 86.66, "change_pct": -1.75, "amount": 993720000,
+             "facts": {"snapshot_fetched_at": "2026-12-25T19:11:26+08:00"},
+             "research_evidence": {"announcements_and_news": {"items": [news]}}}
+
+    def check(text):
+        return validate_review_facts({"facts": [text], "numeric_facts": numeric_facts(stock)}, stock, require_echo=True)
+
+    for label, correct, wrong in [("涨跌幅", "-1.75%", "15%"), ("收盘价", "86.66元", "125元"),
+                                  ("成交额", "9.9372亿元", "7.42亿元")]:
+        assert not check(stamp + label + correct)
+        assert check(stamp + label + wrong)
+    text = "新闻检索显示2026-12-24该股因日涨幅达15%登龙虎榜，当日收报88.2元、涨跌幅20.00%。"
+    assert not check(text)
+    assert check(text.replace("15%", "12%"))
+    assert check(text.replace("20.00%", "15%"))
+    assert check(text.replace("12-24", "12-23"))
+    assert not check("2026-12-24涨跌幅20.00%，" + stamp + "涨跌幅-1.75%")
+    assert check("2026-12-24涨跌幅20.00%，" + stamp + "涨跌幅15%")
+    assert check("2026-12-24收盘价86.66元")
+    assert not check("2026-12-24收盘价88.2元")
+    assert check("昨日收盘价86.66元")
+    assert not check("昨日收盘价88.2元")
+    stock["facts"]["snapshot_fetched_at"] = "2026-12-25T10:11:26+08:00"
+    assert check(stamp + "收盘价86.66元")

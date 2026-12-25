@@ -364,7 +364,8 @@ class AkshareFundamentalAdapter:
                 continue
         return None, None, errors
 
-    def get_fundamental_bundle(self, stock_code: str, *, financial_only: bool = False) -> Dict[str, Any]:
+    def get_fundamental_bundle(self, stock_code: str, *, financial_only: bool = False,
+                               first_dated_report: bool = False) -> Dict[str, Any]:
         """
         Return normalized fundamental blocks from AkShare with partial tolerance.
         """
@@ -462,6 +463,11 @@ class AkshareFundamentalAdapter:
             if any(report.get(key) is not None for key in ("revenue", "net_profit_parent", "operating_cash_flow", "roe")):
                 result["earnings"]["financial_report"] = existing
             result["source_chain"].append(f"growth:{fin_source}")
+            # The close pipeline has one deadline for the core report. Do not
+            # discard usable, dated results waiting for a missing optional field.
+            if (first_dated_report and report_date and result["earnings"].get("financial_report")
+                    and any(result["growth"].get(key) is not None for key in ("revenue_yoy", "net_profit_yoy"))):
+                break
             if not financial_only or (report_date and all(existing.get(field) is not None
                                   for field in ("revenue", "net_profit_parent", "operating_cash_flow", "roe"))
                                   and result["growth"].get("revenue_yoy") is not None
@@ -472,6 +478,14 @@ class AkshareFundamentalAdapter:
             result["status"] = "partial" if result["growth"] or result["earnings"] else "not_supported"
             return result
 
+        self._add_earnings_extras(stock_code, result)
+        report = result["earnings"].get("financial_report", {})
+        self._add_institution(stock_code, report.get("report_date"), result)
+        has_content = bool(result["growth"] or result["earnings"] or result["institution"])
+        result["status"] = "partial" if has_content else "not_supported"
+        return result
+
+    def _add_earnings_extras(self, stock_code: str, result: dict) -> None:
         # Earnings forecast
         forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
             ("stock_yjyg_em", {"symbol": stock_code}),
@@ -515,35 +529,43 @@ class AkshareFundamentalAdapter:
                 result["earnings"]["dividend"] = dividend_payload
                 result["source_chain"].append(f"dividend:{dividend_source}")
 
-        # Institution / top shareholders
-        inst_df, inst_source, inst_errors = self._call_df_candidates([
-            ("stock_institute_hold", {}),
-            ("stock_institute_recommend", {}),
-        ])
-        result["errors"].extend(inst_errors)
-        if inst_df is not None:
-            row = _extract_latest_row(inst_df, stock_code)
-            if row is not None:
-                inst_change = _safe_float(_pick_by_keywords(row, ["增减", "变化", "变动", "持股变化"]))
-                result["institution"]["institution_holding_change"] = inst_change
-                result["source_chain"].append(f"institution:{inst_source}")
+    def _add_institution(self, stock_code: str, report_date: Optional[str], result: dict) -> None:
+        # AkShare's no-argument endpoints default to an unrelated period or
+        # security. Ratings and household counts are not holding changes.
+        period = _safe_datetime(report_date)
+        if period is None or period.strftime("%m%d") not in {"0331", "0630", "0930", "1231"}:
+            result["errors"].append("institution:missing_report_period")
+            return
+        quarter = f"{period.year}{period.month // 3}"
+        frame, source, errors = self._call_df_candidates([("stock_institute_hold", {"symbol": quarter})])
+        result["errors"].extend(errors)
+        if frame is None or "证券代码" not in frame.columns:
+            return
+        rows = frame.loc[frame["证券代码"].astype(str).map(_normalize_code) == _normalize_code(stock_code)]
+        if len(rows) != 1:
+            result["errors"].append("institution:unverified_issuer")
+            return
+        row = rows.iloc[0]
+        for field, column in (("institution_holding_change", "持股比例增幅"),
+                              ("institution_count_change", "机构数变化"),
+                              ("institution_count", "机构数"), ("holding_ratio", "持股比例")):
+            value = _safe_float(row.get(column))
+            if value is not None:
+                result["institution"][field] = value
+        if result["institution"]:
+            result["institution"]["report_date"] = period.date().isoformat()
+            result["source_chain"].append(f"institution:{source}:{quarter}")
 
-        top10_df, top10_source, top10_errors = self._call_df_candidates([
-            ("stock_gdfx_top_10_em", {"symbol": stock_code}),
-            ("stock_gdfx_top_10_em", {}),
-            ("stock_zh_a_gdhs_detail_em", {"symbol": stock_code}),
-            ("stock_zh_a_gdhs_detail_em", {}),
-        ])
-        result["errors"].extend(top10_errors)
-        if top10_df is not None:
-            row = _extract_latest_row(top10_df, stock_code)
-            if row is not None:
-                holder_change = _safe_float(_pick_by_keywords(row, ["增减", "变化", "持股变化", "变动"]))
-                result["institution"]["top10_holder_change"] = holder_change
-                result["source_chain"].append(f"top10:{top10_source}")
-
-        has_content = bool(result["growth"] or result["earnings"] or result["institution"])
-        result["status"] = "partial" if has_content else "not_supported"
+    def get_supplement(self, stock_code: str, section: str, report_date: Optional[str]) -> dict:
+        # Allocate independent containers: a timed-out worker can finish late
+        # but cannot mutate a published or cached financial report.
+        result = {"earnings": {}, "institution": {}, "source_chain": [], "errors": []}
+        if section == "institution":
+            self._add_institution(stock_code, report_date, result)
+        elif section == "earnings":
+            self._add_earnings_extras(stock_code, result)
+        else:
+            raise ValueError("unsupported fundamental supplement")
         return result
 
     def get_capital_flow(self, stock_code: str, top_n: int = 5) -> Dict[str, Any]:

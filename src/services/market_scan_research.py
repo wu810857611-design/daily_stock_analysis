@@ -149,6 +149,36 @@ def _previous_background(block: Any, code: str, org_id: str, now: datetime, end:
             "query": query, "items": [item], "body_excerpt_count": 1, "reused_from_previous_scan": True}
 
 
+def _same_filing_excerpt(previous: Any, item: dict, code: str, org_id: str,
+                         start: datetime, now: datetime) -> dict | None:
+    """Recover a timed-out PDF only after a new index confirms the exact filing."""
+    if not org_id or _previous_issuer(previous, code, start, now) != org_id:
+        return None
+    prior = previous.get("items")
+    if not isinstance(prior, list):
+        return None
+    for entry in prior:
+        if not has_announcement_excerpt(entry) or entry.get("body_status") or entry.get("source") != "cninfo":
+            continue
+        if not all(entry.get(k) == item.get(k) for k in ("url", "title", "published_date", "document_source")):
+            continue
+        parsed = urlparse(item["url"])
+        if (parsed.hostname != "www.cninfo.com.cn" or parsed.path != "/new/disclosure/detail"
+                or parse_qs(parsed.query).get("orgId") != [org_id]
+                or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("document_sha256", "")))):
+            continue
+        try:
+            stamp = datetime.fromisoformat(entry["fetched_at"])
+            if stamp.tzinfo and stamp <= now and stamp.astimezone(now.tzinfo).date() == now.date():
+                saved = {key: entry[key] for key in ("excerpt", "document_sha256", "fetched_at",
+                         "extraction", "text_extractor", "document_bytes") if key in entry}
+                return {**saved, "body_excerpt_available": True, "content_reviewed": False,
+                        "reused_from_previous_scan": True}
+        except (ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
 def _previous_issuer(block: Any, code: str, start: datetime, now: datetime) -> str | None:
     """Recover only the routing ID. Always query a fresh index and verify its rows."""
     if (not isinstance(block, Mapping) or block.get("status") not in ("partial", "no_results")
@@ -324,6 +354,10 @@ class ScanResearchCollector:
         if shenzhen or config.fundamental_fetch_timeout_seconds > stage_limit / 2:
             announcement_seconds = max(stage_limit, min(stage_limit * 1.5, 12.0, spare))
         budget = stage("announcements", announcement_seconds)
+        # Give the fallback directory, index and document the unused time.
+        # Do not extend the first identity probe or consume the news slot.
+        document_deadline = min(deadline - stage_limit, time.monotonic() + 2 * stage_limit)
+
         try:
             offshore = code.startswith("HK")
             target = code[2:] if offshore else code
@@ -360,10 +394,12 @@ class ScanResearchCollector:
                     if exc.error_class == "announcement_issuer_identity_ambiguous":
                         raise
                     errors.append(f"announcement_issuer_lookup:{exc.error_class}")
-                    if exc.error_class == "TimeoutError" and not offshore:
+                    if exc.error_class in {"TimeoutError", "ReadTimeout", "ConnectTimeout"} and not offshore:
                         org_id = _previous_issuer(self._previous.get(code, {}).get("announcements"), code, earliest, now)
                         if org_id:
                             recent["issuer_id_source"] = "same_day_cninfo_query"
+                if not offshore:
+                    budget.deadline = max(budget.deadline, document_deadline)
                 if org_id is None:
                     issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
                                           f"cninfo:issuers:{'hke' if offshore else 'szse'}")
@@ -481,6 +517,8 @@ class ScanResearchCollector:
             for position, item in enumerate(documents):
                 if position and budget.deadline - time.monotonic() < 0.05:
                     break
+                if source == "szse":
+                    budget.deadline = max(budget.deadline, document_deadline)
                 try:
                     document_url = announcement_document_url(item["url"], code, item["published_date"])
                     item["document_source"] = document_url
@@ -504,6 +542,14 @@ class ScanResearchCollector:
                         item["body_diagnostics"] = exc.evidence_diagnostics
                     section = "historical_announcement_body" if background else "announcement_body"
                     errors.append(f"{section}:{item['body_status']}")
+                    if (not background and source == "cninfo" and not offshore and not invalid_rows
+                            and item["body_status"] in {"TimeoutError", "ReadTimeout", "ConnectTimeout", "ConnectionError"}):
+                        prior = _same_filing_excerpt(self._previous.get(code, {}).get("announcements"),
+                                                      item, code, org_id, earliest, now)
+                        if prior:
+                            item["fetch_error"] = item.pop("body_status")
+                            item.update(prior)
+                            break
             announcements["body_excerpt_count"] = sum(has_announcement_excerpt(item) for item in announcements["items"])
             if (background and items and not announcements["body_excerpt_count"] and source == "cninfo"
                     and items[0].get("body_status") in {"TimeoutError", "ConnectionError", "ReadTimeout", "BudgetExhausted"}):

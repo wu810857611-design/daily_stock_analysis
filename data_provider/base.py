@@ -3179,7 +3179,8 @@ class DataFetcherManager:
             nonlocal remaining_seconds
             remaining_seconds = max(0.0, remaining_seconds - consumed_ms / 1000.0)
 
-        valuation_timeout = min(fetch_timeout, remaining_seconds)
+        # Never let the duplicate quote request consume the filing budget.
+        valuation_timeout = min(fetch_timeout, remaining_seconds if is_etf else remaining_seconds / 4)
         if valuation_timeout > 0:
             quote_payload, valuation_err, valuation_ms = self._run_with_retry(
                 lambda: self.get_realtime_quote(stock_code),
@@ -3214,16 +3215,21 @@ class DataFetcherManager:
             [valuation_err] if valuation_err else [],
         )
 
-        # growth / earnings / institution (one AkShare call)
+        # Commit financial evidence before slower optional calls. Each worker
+        # returns its own payload and shares the original stage budget.
+        supplement_errors = {"institution": [], "earnings": []}
+        supplement_sources = {"institution": [], "earnings": []}
         if remaining_seconds <= 0:
             bundle_status = "failed"
             bundle_payload: Dict[str, Any] = {}
             bundle_errors = ["fundamental stage timeout"]
             bundle_ms = 0
         else:
-            bundle_timeout = min(fetch_timeout, remaining_seconds)
+            bundle_timeout = min(fetch_timeout, remaining_seconds if is_etf else remaining_seconds * 0.55)
             bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
+                lambda: self._fundamental_adapter.get_fundamental_bundle(
+                    stock_code, financial_only=not is_etf, first_dated_report=not is_etf,
+                ),
                 bundle_timeout,
                 "fundamental_bundle",
             )
@@ -3265,6 +3271,25 @@ class DataFetcherManager:
         else:
             institution_payload = dict(institution_payload)
 
+        report = earnings_payload.get("financial_report")
+        period = report.get("report_date") if isinstance(report, dict) else None
+        if not is_etf and period:
+            for section, data in (("institution", institution_payload), ("earnings", earnings_payload)):
+                timeout = min(fetch_timeout, remaining_seconds / 2)
+                extra, error, elapsed = self._run_with_retry(
+                    lambda key=section: self._fundamental_adapter.get_supplement(stock_code, key, period),
+                    timeout, f"fundamental_{section}",
+                )
+                _consume_budget(elapsed)
+                if isinstance(extra, dict):
+                    data.update(extra[section])
+                    supplement_errors[section].extend(extra["errors"])
+                    supplement_sources[section] = self._normalize_source_chain(
+                        extra["source_chain"], section, "ok" if extra[section] else "not_supported", elapsed)
+                elif error:
+                    supplement_errors[section].append(error)
+                    supplement_sources[section] = self._normalize_source_chain([], section, "failed", elapsed)
+
         # Derive TTM dividend yield from already-fetched quote price; avoid extra quote calls.
         earnings_extra_errors: List[str] = []
         dividend_payload = earnings_payload.get("dividend")
@@ -3303,12 +3328,14 @@ class DataFetcherManager:
         adapter_errors.extend(bundle_errors)
         growth_errors = list(adapter_errors)
         earnings_errors = list(adapter_errors)
-        earnings_errors.extend(earnings_extra_errors)
-        institution_errors = list(adapter_errors)
+        earnings_errors.extend(earnings_extra_errors + supplement_errors["earnings"])
+        institution_errors = list(adapter_errors) + supplement_errors["institution"]
 
         growth_status = self._infer_block_status(growth_payload, bundle_status)
         earnings_status = self._infer_block_status(earnings_payload, bundle_status)
-        institution_status = self._infer_block_status(institution_payload, bundle_status)
+        institution_status = self._infer_block_status(
+            institution_payload, "failed" if institution_errors else "not_supported",
+        )
 
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
@@ -3319,13 +3346,13 @@ class DataFetcherManager:
         result_ctx["earnings"] = self._build_fundamental_block(
             earnings_status,
             earnings_payload,
-            bundle_chain,
+            bundle_chain + supplement_sources["earnings"],
             earnings_errors,
         )
         result_ctx["institution"] = self._build_fundamental_block(
             institution_status,
             institution_payload,
-            bundle_chain,
+            bundle_chain + supplement_sources["institution"],
             institution_errors,
         )
 

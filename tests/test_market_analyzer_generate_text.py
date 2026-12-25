@@ -710,6 +710,9 @@ class TestAnalyzerGenerateText:
                 "report", {"max_tokens": 8192}, response_validator=analyzer._validate_json_response,
                 audit_context={"stock_code": "300308", "stock_name": "中际旭创"},
             )
+        prompt = dispatch.call_args_list[0].args[1]["messages"][-1]["content"]
+        assert 'stock_name exactly to "中际旭创(300308)"' in prompt
+        assert 'stock_code to the string "300308"' in prompt
         for case, field in [("wrong_code", "code"), ("wrong_name", "name_binding"),
                             ("incomplete", "dashboard"), ("bad_score", "sentiment_score")]:
             if mode == case:
@@ -3646,3 +3649,17 @@ Sector text.
         assert violations == [], (
             f"market_analyzer.py still accesses private Analyzer attributes: {violations}"
         )
+
+
+@pytest.mark.parametrize("label,accept", [
+    ("剑桥科技 A股（603083）", True), ("剑桥科技（A股） (603083)", True),
+    ("剑桥科技 H股（603083）", False), ("剑桥科技（HK06166）", False),
+    ("剑桥科技A股", False), ("剑桥科技控股（603083）", False),
+])
+def test_qwen_share_class_requires_exact_symbol(label, accept):
+    from src.analyzer import GeminiAnalyzer
+    row = {"stock_name": label, "sentiment_score": 25, "dashboard": {"test": 1},
+           "analysis_summary": "summary", "trend_prediction": "trend", "operation_advice": "advice"}
+    raw = json.dumps([row])
+    result = GeminiAnalyzer._unwrap_qwen_report(raw, {"stock_code": "603083", "stock_name": "剑桥科技"}, "stop")
+    assert json.loads(result) == (row if accept else [row])

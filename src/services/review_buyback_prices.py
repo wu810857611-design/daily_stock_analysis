@@ -18,8 +18,8 @@ _VALID_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-
 _CCY = r"HKD|港元|港币|CNY|RMB|人民币(?:元)?|USD|美元|元"
 _PRICE_UNIT = rf"(?:[万亿]?(?:{_CCY})|[万亿%倍]|日元|欧元|(?-i:[A-Z]{{3}}))"
 _SCALAR = re.compile(
-    r"(?:(?P<high>最高(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)上限)"
-    r"|(?P<low>最低(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)下限)"
+    r"(?:(?P<high>(?:成交|回购|购回)价格?最高|最高(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)上限)"
+    r"|(?P<low>(?:成交|回购|购回)价格?最低|最低(?:回购|购回|成交)?价(?:格)?|(?:价格?|区间)下限)"
     r"|(?P<average>均价|平均(?:回购|购回|成交)?价(?:格)?))"
     rf"\s*(?:约为|约|为|是|[:=])?\s*(?P<prefix>人民币|CNY|RMB|港币|HKD|USD|美元)?\s*(?P<value>{_NUMBER})\s*(?P<unit>{_PRICE_UNIT})?", re.I,
 )
@@ -41,7 +41,7 @@ _BREAK = re.compile(r"[。！？!?；;\n]+|,(?=[^,]{0,20}(?:" + _PLANNED.pattern
                     r"))|,(?=[^,]{0,12}(?:已于|实际|已经)[^,]{0,20}(?:回购|购回))")
 _RELATIVE_DAY = re.compile(r"昨日|昨天|今日|今天|上周|上月|前日")
 _OTHER_PRICE = re.compile(r"股价|股票(?:当日|日内|交易)|收盘价|目标价|买入区|止损|日内行情|当日行情|市场交易价|二级市场")
-_FOLLOWUP = re.compile(r"^(?:其中|本次|其)?\s*(?:每股|最低|最高|平均|均价|回购价|价格区间|成交均价)")
+_FOLLOWUP = re.compile(r"^(?:其中|本次|其)?\s*(?:每股|最低|最高|平均|均价|回购价|成交价|价格区间|成交均价)")
 _OTHER_SUBJECT = re.compile(r"子公司|母公司|控股股东|供应商|同行|竞争对手|其他公司|另(?:有|一家|据)|相比|分别|多家公司")
 _ROLES = ("low", "high", "average")
 _TRANSLATE = str.maketrans("購價幣萬億總為區間於約數額", "购价币万亿总为区间于约数额")
@@ -84,6 +84,11 @@ def _price(literal: str):
 
 
 def _roles(sentence: str):
+    # Expand the shared noun only within a coordinated price pair.
+    sentence = re.sub(
+        rf"((?:成交|回购|购回)价格?最[高低](?:为)?\s*(?:人民币|港币|HKD|CNY)?\s*{_NUMBER}\s*(?:{_PRICE_UNIT})?(?:/股)?\s*[、,]\s*)(最[高低])(?!价)",
+        r"\1成交价\2", sentence,
+    )
     for pattern in (_RANGE, _SCALAR):
         for match in pattern.finditer(sentence):
             # The last subject in this clause may be the market or a trade plan.
@@ -287,6 +292,18 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
             for day, average in _hk_disclosed_averages(text, published):
                 observations[day, "HKD"]["average", True].add(average)
         day = _day_of_source(text, published)
+        if official and not day and not background and re.fullmatch(r"\d{6}", str(candidate.get("code", ""))):
+            # Only use an explicit issuer execution, never the board approval
+            # or signature date of a multi-date mainland disclosure.
+            body = re.sub(r"\s+", "", text.partition("\n")[2])
+            executions = [
+                part for part in re.split(r"[。；;]", body)
+                if re.search(r"\d{4}年\d{1,2}月\d{1,2}日,?本?公司首次通过[^,]{0,64}回购(?:公司)?股份[\d,]+股", part)
+                and not (_PLANNED.search(part) or _CUMULATIVE.search(part) or _OTHER_SUBJECT.search(part))
+            ]
+            if len(executions) == 1:
+                text = executions[0]
+                day = _day_of_source(text, published)
         currencies = {_currency(c) for c in re.findall(_CCY, text, re.I) if c != "元"}
         if not currencies and not str(candidate.get("code", "")).startswith("HK") and "元" in text:
             currencies.add("CNY")

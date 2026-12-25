@@ -361,3 +361,20 @@ def test_unverified_historical_fills_rejected(case):
     else:
         item["excerpt"] = item["excerpt"].replace("公司首次", {"plan": "拟", "cumulative": "累计", "other": "子公司"}[case])
     assert not fact_contract(stock).get("buyback_prices")
+
+
+def test_first_execution_pdf_with_plan_and_signature_dates():
+    item = {"published_date": "2026-12-25", "title": "高伟达：关于首次回购公司股份的公告",
+            "body_excerpt_available": True,
+            "excerpt": "2026年2月9日审议通过回购方案，价格上限30.64元。2026年12月24日，公司首次通过专用账户以集中竞价方\n"
+                       "式回购公司股份677,600股，最高成交价为10.85\n元/股，最低成交价为10.60元/股。董事会2026年12月25日"}
+    stock = {"code": "300465", "name": "高伟达", "research_evidence": {"announcements": {"items": [item]}}}
+    start = "2026-12-25公告披露：2026-12-24首次回购677600股，"
+    for claim in ["成交价最低10.60元/股、最高10.85元/股", "最高成交价10.85元，最低成交价10.60元",
+                  "成交价10.60–10.85元/股", "成交价最高10.85元、最低10.60元"]:
+        assert not check(stock, start + claim)
+        assert check(stock, start + claim.replace("10.60", "10.01"))
+        assert check(stock, start + claim.replace("10.85", "30.64"))
+        assert check(stock, start.replace("12-24", "12-25") + claim)
+    item["excerpt"] = item["excerpt"].replace("公司首次", "公司拟")
+    assert check(stock, start + "成交价最低10.60元/股、最高10.85元/股")
