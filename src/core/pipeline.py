@@ -50,7 +50,7 @@ from src.report_language import (
     normalize_report_language,
 )
 from src.search_service import SearchService
-from src.services.scan_news_fallbacks import fetch_close_news
+from src.services.scan_news_fallbacks import fetch_close_news, filter_close_listings
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
@@ -68,7 +68,7 @@ from src.services.daily_market_context import (
 )
 from src.services.social_sentiment_service import SocialSentimentService
 from src.services.intelligence_service import IntelligenceService
-from src.services.market_hotspot_service import MarketHotspotService, fetch_close_spot_rankings
+from src.services.market_hotspot_service import MarketHotspotService, close_ranking_snapshot, fetch_close_spot_rankings
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
@@ -1101,9 +1101,14 @@ class StockAnalysisPipeline:
                     logger.warning("收盘排名 %s %s 失败 %s", dataset, source, type(exc).__name__)
                 with lock:
                     outstanding -= 1
-                    used = not result.done() and bool(top or bottom or not outstanding)
+                    used = not result.done() and bool(top or bottom)
                     if used:
                         result.set_result((top, bottom, source))
+                    elif not outstanding and not result.done():
+                        result.set_result(([], [], "unavailable"))
+                if used and live_close:
+                    close_ranking_snapshot(getattr(self.config, "database_path", None), dataset,
+                                           self.close_analysis_date, now, save=(top, bottom, source))
                 logger.info("收盘排名 %s %s top=%d bottom=%d used=%s elapsed=%.2fs",
                             dataset, source, len(top), len(bottom), used, time.monotonic() - start)
 
@@ -1177,10 +1182,19 @@ class StockAnalysisPipeline:
                 else:
                     logger.warning("[%s] 收盘排名 %s 等待超时，保留已取板块", code, key)
                     top, bottom, source = [], [], "timeout"
+                provenance = {}
+                if not top and not bottom:
+                    dataset = "sector_rankings" if key == "boards" else "concept_rankings"
+                    prior = close_ranking_snapshot(getattr(self.config, "database_path", None), dataset,
+                                                   self.close_analysis_date, get_market_now(market))
+                    if prior:
+                        top, bottom, source = prior["top"], prior["bottom"], "same_day_cache"
+                        provenance = {"cached_provider": prior["source"], "cached_at": prior["at"]}
+                        logger.info("[%s] 收盘排名 %s 使用同日缓存 %s %s", code, dataset, prior["source"], prior["at"])
                 # Preload even an empty result to suppress another per-stock fetch.
                 inputs[key] = {
                     "status": "ok" if top and bottom and source == "primary" else "partial",
-                    "data": {"top": top, "bottom": bottom, "fetch_attempted": True, "provider": source},
+                    "data": {"top": top, "bottom": bottom, "fetch_attempted": True, "provider": source, **provenance},
                 }
                 if key == "concept_boards" and (top or bottom) and key not in enriched:
                     enriched = {**enriched, key: inputs[key]}
@@ -2869,6 +2883,9 @@ class StockAnalysisPipeline:
                 results = self.search_service.search_comprehensive_intel(
                     stock_code=code, stock_name=stock_name, max_searches=5,
                 ) or {}
+                if results and close_date and market in ("cn", "hk"):
+                    results = filter_close_listings(results, code, stock_name, get_market_now(market),
+                                                    int(self.config.get_effective_news_window_days()))
                 if results:
                     count = sum(len(r.results) for r in results.values() if r and r.success)
                     if count or not close_date:

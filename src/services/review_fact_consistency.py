@@ -52,6 +52,14 @@ def fact_contract(candidate: Mapping[str, Any]) -> dict:
     prices = buyback_price_evidence(candidate)
     if prices:
         contract["buyback_prices"] = prices
+    facts = candidate.get("facts")
+    if isinstance(facts, Mapping):
+        cutoff = str(facts.get("snapshot_fetched_at") or facts.get("as_of") or "")[:10]
+        disclosures = [{"date": day.isoformat(), "subject": key.removesuffix("_pb"), "pb": next(iter(values))}
+                       for (key, day), values in _dated_evidence(candidate, cutoff).items()
+                       if key in {"issuer_pb", "industry_pb"} and len(values) == 1]
+        if disclosures:
+            contract["announcement_pb"] = disclosures
     return contract
 
 
@@ -248,6 +256,14 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 if not (has_announcement_excerpt(item) and re.search(rf"证券代码[:：]{code}(?!\d)", body)
                         and name in body and item.get("source") == "cninfo"):
                     continue
+                if (re.findall(r"证券代码[:：](\d{6})", body) == [code]
+                        and re.search(rf"证券简称[:：]{re.escape(name)}(?![A-Za-z0-9])", body)):
+                    for subject, value in re.findall(
+                        r"(?:^|[，,。；;：:])(?:本)?(公司所处行业|公司)(?:最新)?市净率为"
+                        r"(\d{1,8}(?:\.\d{1,8})?)倍?(?=$|[，,。；;])", body,
+                    ):
+                        key = "issuer_pb" if subject == "公司" else "industry_pb"
+                        records.setdefault((key, day), set()).add(float(value))
                 values = re.findall(r"(?:本公司|公司股票价格)[^。；]{0,48}?[，,]动态市盈率(?:处于|为)"
                                     r"(\d+(?:\.\d+)?)倍", body)
                 amounts = [float(v) for v in values]
@@ -365,6 +381,26 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
         return None
     stamp = dates[-1]
     scope = clause[stamp.end():]
+    if field == "pb" and "公告" in scope:
+        # Resolve the immediate subject, not an earlier subject in the same sentence.
+        normalized = re.sub(r"\s+", "", scope)
+        subject = re.fullmatch(
+            r"[，,：:]?(?:异常波动)?公告(?:披露|显示|指出|中)?[，,：:]?"
+            r"(?:(?:本?公司|行业)(?:最新)?(?:市净率|PB)(?:为|约|[:：])?\d+(?:\.\d+)?倍?[，,])?"
+            r"(本?公司所处行业|行业(?:平均)?|本?公司)(?:最新)?", normalized, re.I)
+        if subject:
+            if (not stamp["year"] or _FOREIGN.search(clause[:stamp.start()])
+                    or re.match(r"\s*[%％元]", suffix)
+                    or any(token != code for token in re.findall(r"(?<![\d.])\d{6}(?!\d)", clause))):
+                return set()
+            try:
+                day = date(int(stamp["year"]), int(stamp["month"]), int(stamp["day"]))
+            except ValueError:
+                return set()
+            key = "issuer_pb" if subject[1] in {"公司", "本公司"} else "industry_pb"
+            return records.get((key, day), set())
+        if not _CURRENT.search(scope):
+            return set()
     if _CURRENT.search(scope) or clause.endswith("今"):
         return None
     if field in {"pe", "pb"}:

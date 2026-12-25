@@ -673,7 +673,8 @@ class TestAnalyzerGenerateText:
         "single", "separate", "multiple", "wrong_name", "wrong_code", "duplicate",
         "missing", "empty", "nested", "filtered", "incomplete", "bad_score", "trailing",
     ])
-    def test_qwen_singleton_stock_binding(self, mode):
+    def test_qwen_singleton_stock_binding(self, mode, caplog):
+        caplog.set_level("INFO")
         analyzer = self._make_analyzer()
         primary, backup = "openai/qwen4-max", "deepseek/deepseek-flash"
         analyzer._config_override = SimpleNamespace(
@@ -709,6 +710,10 @@ class TestAnalyzerGenerateText:
                 "report", {"max_tokens": 8192}, response_validator=analyzer._validate_json_response,
                 audit_context={"stock_code": "300308", "stock_name": "中际旭创"},
             )
+        for case, field in [("wrong_code", "code"), ("wrong_name", "name_binding"),
+                            ("incomplete", "dashboard"), ("bad_score", "sentiment_score")]:
+            if mode == case:
+                assert f"failed_checks={field}" in caplog.text
         valid = mode in ("single", "separate")
         assert [c.args[0] for c in dispatch.call_args_list] == ([primary] if valid else [primary, backup])
         assert json.loads(answer) == (row if valid else {"analysis_summary": "fallback"})

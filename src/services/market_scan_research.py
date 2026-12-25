@@ -149,12 +149,26 @@ def _previous_background(block: Any, code: str, org_id: str, now: datetime, end:
             "query": query, "items": [item], "body_excerpt_count": 1, "reused_from_previous_scan": True}
 
 
+def _previous_issuer(block: Any, code: str, start: datetime, now: datetime) -> str | None:
+    """Recover only the routing ID. Always query a fresh index and verify its rows."""
+    if (not isinstance(block, Mapping) or block.get("status") not in ("partial", "no_results")
+            or block.get("evidence_type") != "official_announcement_index" or block.get("rejected_rows")):
+        return None
+    query = block.get("query")
+    if (not isinstance(query, Mapping) or query.get("symbol") != code
+            or query.get("source") != "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+            or query.get("from") != start.date().isoformat() or query.get("to") != now.date().isoformat()):
+        return None
+    org = query.get("org_id")
+    return org if isinstance(org, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", org) else None
+
+
 class ScanResearchCollector:
     def __init__(self, timeout_seconds: float = 30.0, *, previous_scan: Mapping | None = None) -> None:
         self.timeout_seconds = timeout_seconds
         rows = (previous_scan or {}).get("candidates")
-        self._background = {
-            row["code"]: row["research_evidence"].get("historical_announcements")
+        self._previous = {
+            row["code"]: row["research_evidence"]
             for row in (rows if isinstance(rows, list) else [])
             if isinstance(row, Mapping) and isinstance(row.get("code"), str)
             and isinstance(row.get("research_evidence"), Mapping)
@@ -299,6 +313,7 @@ class ScanResearchCollector:
                          "content_reviewed": False, "items": [], "rejected_rows": []}
         recent = announcements
         background = {}
+        prior_background = self._previous.get(code, {}).get("historical_announcements")
         earliest = now - timedelta(days=config.news_max_age_days)
         previous_end = earliest - timedelta(days=1)
         shenzhen = szse_stock_code(code)
@@ -345,6 +360,10 @@ class ScanResearchCollector:
                     if exc.error_class == "announcement_issuer_identity_ambiguous":
                         raise
                     errors.append(f"announcement_issuer_lookup:{exc.error_class}")
+                    if exc.error_class == "TimeoutError" and not offshore:
+                        org_id = _previous_issuer(self._previous.get(code, {}).get("announcements"), code, earliest, now)
+                        if org_id:
+                            recent["issuer_id_source"] = "same_day_cninfo_query"
                 if org_id is None:
                     issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
                                           f"cninfo:issuers:{'hke' if offshore else 'szse'}")
@@ -488,7 +507,7 @@ class ScanResearchCollector:
             announcements["body_excerpt_count"] = sum(has_announcement_excerpt(item) for item in announcements["items"])
             if (background and items and not announcements["body_excerpt_count"] and source == "cninfo"
                     and items[0].get("body_status") in {"TimeoutError", "ConnectionError", "ReadTimeout", "BudgetExhausted"}):
-                prior = _previous_background(self._background.get(code), code, org_id, now, previous_end)
+                prior = _previous_background(prior_background, code, org_id, now, previous_end)
                 if prior and prior["items"][0]["url"] == items[0]["url"]:
                     background["historical_announcements"] = prior
             if not items:
@@ -502,7 +521,7 @@ class ScanResearchCollector:
             reason = getattr(exc, "error_class", type(exc).__name__)
             errors.append(f"{section}:{reason}")
             if background and reason in {"TimeoutError", "ConnectionError", "ReadTimeout", "BudgetExhausted"}:
-                prior = _previous_background(self._background.get(code), code, org_id, now, previous_end)
+                prior = _previous_background(prior_background, code, org_id, now, previous_end)
                 if prior:
                     background["historical_announcements"] = prior
 

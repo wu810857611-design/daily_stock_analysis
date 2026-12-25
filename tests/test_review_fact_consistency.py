@@ -777,3 +777,28 @@ def test_same_day_wire_turnover_is_scoped_to_issuer_source_and_minute():
     wire["items"] = [item]
     stock["facts"]["snapshot_fetched_at"] = "2026-12-21T14:20:59+08:00"
     assert check(text)
+
+
+def test_announcement_pb_must_match_issuer_date_and_subject_separately():
+    item = {"source": "cninfo", "published_date": "2026-12-23", "body_excerpt_available": True,
+            "excerpt": "证券代码：603955 证券简称：灵动股份。根据中证指数有限公司发布的市净率（中上协行业分类），"
+                       "公司所处行业最新市净率为0.47。公司最新市净率为2.79，明显高于行业平均水平。"}
+    candidate = {"code": "603955", "name": "灵动股份", "pb": 2.63,
+                 "facts": {"snapshot_fetched_at": "2026-12-24T10:00:00+08:00"},
+                 "research_evidence": {"announcements": {"items": [item]}}}
+    def errors(text):
+        return validate_review_facts({"risks": [text], "numeric_facts": numeric_facts(candidate)}, candidate)
+    assert fact_contract(candidate)["announcement_pb"] == [
+        {"date": "2026-12-23", "subject": "industry", "pb": 0.47},
+        {"date": "2026-12-23", "subject": "issuer", "pb": 2.79}]
+    claim = "2026年12月23日公告披露公司PB 2.79，行业PB 0.47。今日快照PB 2.63"
+    assert not errors(claim)
+    assert not errors("2026-12-23公告披露公司最新市净率为2.79。2026-12-23公告披露行业市净率为0.47")
+    for old, new in [("2.79", "2.63"), ("0.47", "2.79"), ("2.63", "2.79"), ("公司", "其他公司"),
+                     ("23日", "22日"), ("23日", "24日"), ("2.79", "2.79%"), ("2026年", "")]:
+        assert errors(claim.replace(old, new))
+    assert errors("公告披露公司PB 2.79") and errors("当前PB 2.79")
+    item["excerpt"] += "公司最新市净率为3.50。"
+    assert errors(claim)
+    item["excerpt"] = item["excerpt"].split("明显")[0].replace("603955", "603956")
+    assert errors(claim) and "announcement_pb" not in fact_contract(candidate)

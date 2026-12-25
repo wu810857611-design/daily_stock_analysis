@@ -4753,3 +4753,39 @@ class WatchAccountSellSymmetryRegressionTests(unittest.TestCase):
         decision = state["outbox"][-1]
         self.assertEqual(decision["payload"]["action_code"], "clear")
         self.assertEqual(decision["payload"]["position_change"], "-100%")
+
+
+def test_hk_half_days_and_retry_use_actual_close_and_quote_age():
+    now = datetime(2026, 12, 24, 11, 59, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    module = intraday_session_module
+    for day, hour in ((23, 16), (24, 12), (25, 0), (31, 12)):
+        stamp = now.replace(day=day)
+        assert module._decision_valid_until(stamp, "HK09976") == stamp.replace(
+            hour=hour, minute=0, second=0).isoformat()
+    assert module._decision_valid_until(now, "301308") == "2026-12-24T15:00:00+08:00"
+    event = {"event_id": "legacy", "symbol": "HK09976", "condition": "sharp_drop",
+             "payload": {"kind": "trade_decision", "action_code": "reduce_1_3",
+                         "quote_time": now.isoformat(), "valid_until": "2026-12-24T16:00:00+08:00"}}
+    assert "有效期：2026-12-24T12:00:00+08:00" in module.render_outbox([event], now)
+    state = {"outbox": [event]}
+    calls = []
+    def sender(**kwargs):
+        calls.append(kwargs)
+        return False
+    assert flush_outbox(state, now=now, sender=sender) == 0
+    assert len(calls) == 1
+    assert flush_outbox(state, now=now + timedelta(seconds=35), sender=sender) == 0
+    assert not state["outbox"] and len(calls) == 1
+    assert state["cancelled_events"][-1]["cancel_reason"] == "hk_decision_or_quote_expired"
+    for age, expired in ((90, False), (91, True), (-1, True)):
+        event["payload"]["quote_time"] = (now - timedelta(seconds=age)).isoformat()
+        assert module._expired_hk_decision(event, now) is expired
+    event["payload"]["quote_time"] = now.isoformat()
+    with patch("src.core.trading_calendar.market_session_close", return_value=None):
+        assert module._expired_hk_decision(event, now)
+    event["payload"]["valid_until"] = now.isoformat()
+    assert module._expired_hk_decision(event, now)
+    lunch = now.replace(day=23, hour=12, minute=0)
+    event["payload"].update(valid_until=module._decision_valid_until(lunch, "HK09976"),
+                            quote_time=(lunch - timedelta(seconds=60)).isoformat())
+    assert module._expired_hk_decision(event, lunch)

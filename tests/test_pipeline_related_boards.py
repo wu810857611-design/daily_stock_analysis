@@ -545,3 +545,34 @@ class PipelineRelatedBoardsTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_only_complete_recent_close_rankings_can_recover_a_later_batch(tmp_path):
+    from datetime import datetime, timedelta
+    from src.services.market_hotspot_service import close_ranking_snapshot
+    now = datetime.fromisoformat("2026-12-24T18:04:00+08:00")
+    db = tmp_path / "db.sqlite"
+    top = [{"name": f"T{i}", "change_pct": 10 - i} for i in range(5)]
+    bottom = [{"name": f"B{i}", "change_pct": -10 + i} for i in range(5)]
+    dataset = "sector_rankings"
+    assert close_ranking_snapshot(db, dataset, now.date(), now, save=(top, bottom, "sina_spot"))
+    assert not close_ranking_snapshot(db, dataset, now.date(), now, save=(top, [], "primary"))
+    assert not close_ranking_snapshot(db, "concept_rankings", now.date(), now)
+    for stamp in (now - timedelta(seconds=1), now + timedelta(minutes=61), now + timedelta(days=1)):
+        assert not close_ranking_snapshot(db, dataset, stamp.date(), stamp)
+    pipeline = PipelineRelatedBoardsTestCase()._close_pipeline()
+    pipeline.config.database_path = db
+    pipeline.close_analysis_date = now.date()
+    pipeline.market_hotspot_service.get_sector_rankings.return_value = ([], [])
+    pipeline._build_market_structure_context = MagicMock(return_value={})
+    with patch("src.core.pipeline.get_market_now", return_value=now + timedelta(minutes=20)), \
+            patch("src.core.pipeline.fetch_close_spot_rankings", return_value=([], [])):
+        pipeline._enrich_market_context(code="002759", stock_name="天际股份", market="cn",
+                                        fundamental_context={"market": "cn"}, trade_date=now.date(),
+                                        market_phase_summary=None)
+    inputs = pipeline._build_market_structure_context.call_args.kwargs["fundamental_context"]
+    assert inputs["boards"]["status"] == "partial"
+    assert inputs["boards"]["data"]["provider"] == "same_day_cache"
+    assert inputs["boards"]["data"]["cached_at"] == now.isoformat()
+    assert inputs["boards"]["data"]["top"] == top
+    assert not inputs["concept_boards"]["data"]["top"]

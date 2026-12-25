@@ -8,11 +8,15 @@ returns explicit data-quality markers when richer hotspot evidence is missing.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+from pathlib import Path
+import tempfile
 import copy
 import threading
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-from datetime import date
+from datetime import date, datetime
 import time
 from typing import Any, Callable, Dict, Hashable, List, Optional, Set, Tuple
 
@@ -67,6 +71,54 @@ def fetch_close_spot_rankings(dataset: str, limit: int, timeout: float):
         return rows[-limit:][::-1], rows[:limit]
 
     return run_isolated(load, timeout, network_timeout_seconds=timeout)
+
+
+def close_ranking_snapshot(db_path, dataset, trade_date, now, *, save=None):
+    """Keep only complete post-close lists across batches sharing the local DB directory."""
+    if (not isinstance(db_path, (str, Path)) or not db_path or str(db_path) == ":memory:"
+            or not isinstance(now, datetime) or not now.tzinfo or now.hour < 15 or now.date() != trade_date
+            or dataset not in {"sector_rankings", "concept_rankings"}):
+        return None
+    tmp = None
+    try:
+        path = Path(db_path).with_suffix(f".{dataset}.json")
+        if save is not None:
+            top, bottom, source = save
+            data = {"dataset": dataset, "source": source, "at": now.isoformat(), "top": top, "bottom": bottom}
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        stamp = datetime.fromisoformat(data["at"])
+        if stamp.tzinfo is None:
+            return None
+        stamp = stamp.astimezone(now.tzinfo)
+        if (stamp.date() != trade_date or stamp.hour < 15 or not 0 <= (now - stamp).total_seconds() <= 3600
+                or data["dataset"] != dataset or data["source"] not in ("primary", "sina_spot")):
+            return None
+        top, bottom = data["top"], data["bottom"]
+        if not all(isinstance(side, list) and len(side) == 5 for side in (top, bottom)):
+            return None
+        rows = top + bottom
+        if (any(not isinstance(row["name"], str) or not row["name"].strip()
+                or type(row["change_pct"]) not in (int, float) or not math.isfinite(row["change_pct"])
+                or abs(row["change_pct"]) > 100 for row in rows)
+                or len({row["name"] for row in rows}) != 10
+                or min(r["change_pct"] for r in top) < max(r["change_pct"] for r in bottom)):
+            return None
+        if save is not None:
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as handle:
+                tmp = Path(handle.name)
+                json.dump(data, handle, allow_nan=False)
+            tmp.replace(path)
+            tmp = None
+        return data
+    except (OSError, TypeError, KeyError, ValueError, OverflowError):
+        return None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("无法清理临时排名快照")
 
 
 class MarketHotspotService:
