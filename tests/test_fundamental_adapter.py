@@ -173,3 +173,14 @@ class TestFundamentalAdapter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_institution_requires_unambiguous_same_issuer_and_period():
+    adapter = AkshareFundamentalAdapter()
+    row = {"证券代码": "300308", "持股比例增幅": 1.2}
+    for records in [[row, row], [{"证券代码": "300502", "持股比例增幅": 1.2}], [{"持股比例增幅": 1.2}]]:
+        with patch.object(adapter, "_call_df_candidates", return_value=(pd.DataFrame(records), "fixture", [])):
+            assert not adapter.get_supplement("300308", "institution", "2025-09-30")["institution"]
+    with patch.object(adapter, "_call_df_candidates") as lookup:
+        assert not adapter.get_supplement("300308", "institution", None)["institution"]
+        lookup.assert_not_called()

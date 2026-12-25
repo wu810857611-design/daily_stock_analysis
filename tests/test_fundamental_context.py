@@ -612,3 +612,39 @@ class TestFundamentalContext(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_close_preserves_dated_report_on_slow_quote_and_earnings(monkeypatch):
+    import pandas as pd
+    import akshare as ak
+
+    manager = DataFetcherManager(fetchers=[])
+    cfg = SimpleNamespace(enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=0,
+                          fundamental_stage_timeout_seconds=1.2, fundamental_fetch_timeout_seconds=1.2,
+                          fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    def slow(*args, **kwargs):
+        time.sleep(1.5)
+        return None
+    monkeypatch.setattr(manager, "get_realtime_quote", slow)
+    for method in ("get_capital_flow_context", "get_dragon_tiger_context", "get_board_context"):
+        monkeypatch.setattr(manager, method, lambda *a, **k: {"status": "not_supported"})
+    monkeypatch.setattr(ak, "stock_financial_abstract", lambda **kwargs: pd.DataFrame([{
+        "报告期": "2025-09-30", "营业收入": 1000, "营业收入同比": 20, "归母净利润": 10, "归母净利润同比": 3,
+        "净资产收益率": 5,
+    }]))
+    monkeypatch.setattr(ak, "stock_financial_analysis_indicator", slow)
+
+    def holdings(symbol):
+        assert symbol == "20253"
+        return pd.DataFrame([{"证券代码": "600001", "机构数变化": 100},
+                             {"证券代码": "600519", "机构数变化": 2, "持股比例增幅": 0.5}])
+    monkeypatch.setattr(ak, "stock_institute_hold", holdings)
+    monkeypatch.setattr(manager._fundamental_adapter, "_add_earnings_extras", slow)
+    ctx = manager.get_fundamental_context("600519")
+    assert ctx["growth"]["data"]["revenue_yoy"] == 20
+    assert ctx["earnings"]["data"]["financial_report"]["report_date"] == "2025-09-30"
+    assert "fundamental_earnings timeout" in ctx["earnings"]["errors"]
+    assert ctx["institution"]["data"]["institution_count_change"] == 2
+    assert ctx["institution"]["data"]["institution_holding_change"] == 0.5
+    assert "fundamental_earnings timeout" not in ctx["institution"]["errors"]

@@ -143,6 +143,7 @@ requires_date 为 true 的历史回购必须明确写出成交日期，披露日
 每条review必须返回 numeric_facts，逐字段复述契约values（缺失值不得补造），并核对自己的facts、推断和风险描述没有数字或币种矛盾。
 values中未提供的PE/PB应省略；仅nullable_missing_fields列出的缺失PE/PB可回传null，绝不能填0或猜测数字。numeric_facts须保留原始数值精度；文字中引用PE/PB时直接使用契约原值，不能直接截去小数。如果数值对结论无必要，可写估值偏高等定性风险。
 20日和60日区间涨跌幅按 momentum20、momentum60 的小数值乘100后表示为百分比，不得写入日涨跌幅。
+龙虎榜上榜门槛和实际涨跌幅分开写。无法核实上榜条件时省略门槛数字。盘中快照不得写成当日收盘价。
 今日涨跌幅使用契约change_pct。今日快照和历史披露分句写，分别标明“今日”和完整交易日期，无法核实的历史数字只描述风险。历史新闻涨跌幅和龙虎榜成交额须单列日期、来源和该股原值，盘中涨幅不得当作收盘涨幅。
 财务数据按 field_periods 和 period_basis 区分年报、季报和滚动口径。近期公告查询为空只能说明该来源未返回记录。
 只有契约announcement_pb列出的历史市净率可单独引用，每个数字独立成句，格式为“YYYY-MM-DD公告披露公司PB 数值”或“YYYY-MM-DD公告披露行业PB 数值”，issuer指公司，industry指行业。其他情况只定性描述估值风险。
@@ -454,6 +455,9 @@ def _review_retry_feedback(
                                if record["date"] == error.get("date") and record["currency"] == error.get("currency")), {})
                 hints.append({"field": field, "error": kind, "expected": source.get(field.removeprefix("buyback_")),
                               "date": source.get("date"), "currency": source.get("currency")})
+                continue
+            if field == "listing_threshold" and kind == "unsupported_listing_threshold":
+                hints.append({"field": field, "error": kind, "action": "omit_unverified_threshold"})
                 continue
             if field == "change_pct" and error.get("horizon") in {"momentum20", "momentum60"}:
                 hints.append({"field": error["horizon"], "expected_ratio": candidate.get(error["horizon"])})

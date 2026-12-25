@@ -1387,3 +1387,80 @@ def test_cross_listing_preserves_a_separable_issuer_event_once():
     filtered = filter_close_listings(results, "301308", "江波龙", now, 3)
     assert list(filtered) == ["news"] and "跌超" not in filtered["news"].results[0].title
     assert "跌超" in row.title
+
+
+@pytest.mark.parametrize("different", ["", "title", "hash", "time", "issuer"])
+def test_recent_document_timeout_requires_same_reconfirmed_index(configured, monkeypatch, different):
+    import src.services.market_scan_research as research
+    code = CANDIDATE["code"]
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    day = now.date().isoformat()
+    query = {"symbol": code, "org_id": "fixture", "from": (now - timedelta(days=3)).date().isoformat(),
+             "source": "https://www.cninfo.com.cn/new/hisAnnouncement/query", "to": day}
+    url = (f"https://www.cninfo.com.cn/new/disclosure/detail?stockCode={code}&announcementId=1000000000"
+           f"&orgId=fixture&announcementTime={day}")
+    row = {"代码": code, "orgId": "fixture", "公告标题": "药明康德公告", "公告时间": now.isoformat(), "公告链接": url}
+    monkeypatch.setattr(research, "cninfo_announcement_index", lambda *_: {"rows": [row], "query": query})
+    monkeypatch.setattr(research, "announcement_excerpt", lambda *_: {
+        "body_excerpt_available": True, "excerpt": "正文", "document_sha256": "a" * 64,
+    })
+    first = ScanResearchCollector(5)(CANDIDATE)
+    previous = {"candidates": [{"code": code, "research_evidence": first}]}
+    old = first["announcements"]["items"][0]
+    if different == "title":
+        row["公告标题"] += "更新"
+    if different == "hash":
+        del old["document_sha256"]
+    if different == "time":
+        old["fetched_at"] = (now - timedelta(days=1)).isoformat()
+    if different == "issuer":
+        first["announcements"]["query"]["org_id"] = "another"
+    monkeypatch.setattr(research, "announcement_excerpt", hanging)
+    result = ScanResearchCollector(5, previous_scan=previous)(CANDIDATE)["announcements"]
+    assert result["body_excerpt_count"] == int(not different)
+    if not different:
+        item = result["items"][0]
+        assert item["document_sha256"] == "a" * 64
+        assert item["reused_from_previous_scan"] and item["fetch_error"] == "TimeoutError"
+        assert item["fetched_at"] == first["announcements"]["items"][0]["fetched_at"]
+    else:
+        assert "excerpt" not in result["items"][0]
+
+
+def test_stalled_issuer_leaves_time_for_verified_document_and_news(configured, monkeypatch):
+    import src.services.market_scan_research as research
+    from src.config import get_config
+
+    config = get_config()
+    config.fundamental_stage_timeout_seconds = config.fundamental_fetch_timeout_seconds = 8
+    config.enable_fundamental_pipeline = False
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    elapsed = [0.0]
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(research, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=advance))
+    # Reproduce the sequence of slow exchange, identity, directory, index
+    # and PDF requests without sleeping or contacting an exchange.
+    durations = iter([5, 4, 2.1, 1.1, 3])
+
+    def isolated(callback, seconds, **kwargs):
+        if "network_timeout_seconds" in kwargs:
+            delay = next(durations)
+            advance(min(delay, seconds))
+            if delay > seconds:
+                raise ResearchCallError("TimeoutError")
+        return callback()
+
+    monkeypatch.setattr(research, "run_isolated", isolated)
+    monkeypatch.setattr(research, "cninfo_issuers", lambda *_: {"300017": "fixture"})
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    row = {"代码": "300017", "orgId": "fixture", "公告标题": "网宿科技公告", "公告时间": day,
+           "公告链接": f"https://static.cninfo.com.cn/finalpage/{day}/1000000000.PDF"}
+    monkeypatch.setattr(research, "cninfo_announcement_index", lambda *_: {"rows": [row], "query": {}})
+    monkeypatch.setattr(research, "announcement_excerpt", lambda *_: {"body_excerpt_available": True, "excerpt": "正文"})
+    result = ScanResearchCollector(30)({**CANDIDATE, "code": "300017", "name": "网宿科技"})
+    assert result["announcements"]["body_excerpt_count"] == 1
+    assert 12 < elapsed[0] <= 16
+    assert any(event["stage"] == "news" for event in result["diagnostics"])
