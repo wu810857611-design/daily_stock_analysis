@@ -215,6 +215,21 @@ class NewsIntel(Base):
         return f"<NewsIntel(code={self.code}, title={self.title[:20]}...)>"
 
 
+class NewsIntelListing(Base):
+    """Another listing's view of an existing article, without the first requester's metadata."""
+
+    __tablename__ = "news_intel_listings"
+    news_id = Column(Integer, ForeignKey("news_intel.id", ondelete="CASCADE"), primary_key=True)
+    code = Column(String(10), primary_key=True, index=True)
+    name = Column(String(50))
+    query_id = Column(String(64), index=True)
+    dimension = Column(String(32))
+    provider = Column(String(32))
+    title = Column(String(300), nullable=False)
+    snippet = Column(Text)
+    fetched_at = Column(DateTime, nullable=False, index=True)
+
+
 class IntelligenceSource(Base):
     """可配置资讯源。"""
 
@@ -1936,6 +1951,18 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     select(NewsIntel).where(NewsIntel.url == url_key)
                 ).scalar_one_or_none()
 
+                if existing and existing.code != code:
+                    # Keep filtered excerpts isolated even for a shared URL.
+                    link = session.get(NewsIntelListing, (existing.id, code))
+                    if link is None:
+                        link = NewsIntelListing(news_id=existing.id, code=code)
+                        session.add(link)
+                    link.name, link.title, link.snippet = name, title, snippet
+                    link.dimension, link.provider = dimension, response.provider
+                    link.query_id = current_query_id or None
+                    link.fetched_at = datetime.now()
+                    session.flush()
+                    continue
                 if existing:
                     existing.name = name or existing.name
                     existing.dimension = dimension or existing.dimension
@@ -2097,6 +2124,28 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             except Exception:
                 return None
 
+    @staticmethod
+    def _with_linked_news(session, rows, condition, limit, *, by_publication=False):
+        """Project secondary listings without mutating or leaking the owning query."""
+        order = (func.coalesce(NewsIntel.published_date, NewsIntelListing.fetched_at)
+                 if by_publication else NewsIntelListing.fetched_at)
+        pairs = session.execute(
+            select(NewsIntel, NewsIntelListing).join(NewsIntelListing)
+            .where(condition).order_by(desc(order), desc(NewsIntelListing.fetched_at)).limit(limit)
+        )
+        merged = {row.url: row for row in rows}
+        for article, link in pairs:
+            merged.setdefault(article.url, NewsIntel(
+                id=article.id, url=article.url, source=article.source, published_date=article.published_date,
+                name=link.name, code=link.code, query_id=link.query_id, dimension=link.dimension,
+                title=link.title, snippet=link.snippet, fetched_at=link.fetched_at, provider=link.provider,
+            ))
+
+        def sort_key(row):
+            stamp = row.fetched_at or datetime.min
+            return (row.published_date or stamp, stamp) if by_publication else stamp
+        return sorted(merged.values(), key=sort_key, reverse=True)[:limit]
+
     def get_recent_news(self, code: str, days: int = 7, limit: int = 20) -> List[NewsIntel]:
         """
         获取指定股票最近 N 天的新闻情报
@@ -2116,7 +2165,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             ).scalars().all()
 
-            return list(results)
+            return self._with_linked_news(
+                session, results, and_(NewsIntelListing.code == code, NewsIntelListing.fetched_at >= cutoff_date), limit,
+            )
 
     def get_news_intel_by_query_id(self, query_id: str, limit: int = 20) -> List[NewsIntel]:
         """
@@ -2142,7 +2193,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             ).scalars().all()
 
-            return list(results)
+            return self._with_linked_news(
+                session, results, NewsIntelListing.query_id == query_id, limit, by_publication=True,
+            )
 
     def save_analysis_history(
         self,

@@ -3130,7 +3130,7 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
         code = context.get("stock_code")
         name = context.get("stock_name")
         single = len(rows) == 1 and isinstance(rows[0], dict)
-        matched = False
+        failures = ["envelope_or_context"]
         if (single and isinstance(code, str) and re.fullmatch(r"(?:HK[0-9]{5}|[0-9]{6})", code)
                 and isinstance(name, str) and name.strip() not in {"", code, f"股票{code}"}):
             row = rows[0]
@@ -3138,16 +3138,19 @@ is_bullish 和 search_performed 用布尔值。价格、均线、涨幅、比率
             expected = name.strip().replace("（", "(").replace("）", ")")
             codes = {code, code.removeprefix("HK")}
             identifiers = [row[k] for k in ("code", "stock_code", "symbol", "ticker") if k in row]
-            matched = (all(isinstance(v, str) and v in codes for v in identifiers)
-                       and (label in {f"{expected}({c})" for c in codes} or (bool(identifiers) and label == expected))
-                       and all(isinstance(row.get(k), str) and row[k].strip()
-                               for k in ("analysis_summary", "trend_prediction", "operation_advice"))
-                       and isinstance(row.get("dashboard"), dict) and bool(row["dashboard"])
-                       and not isinstance(row.get("sentiment_score"), bool)
-                       and re.fullmatch(r"(?:[0-9]{1,2}|100)", str(row.get("sentiment_score"))) is not None)
-        accept = matched and finish == "stop"
-        logger.info("[LLM数组] count=%d single_object=%s identity_and_fields=%s unwrap=%s",
-                    len(rows), single, matched, accept)
+            checks = {
+                "code": all(isinstance(v, str) and v in codes for v in identifiers),
+                "name_binding": label in {f"{expected}({c})" for c in codes} or (bool(identifiers) and label == expected),
+                "dashboard": isinstance(row.get("dashboard"), dict) and bool(row["dashboard"]),
+                "sentiment_score": (not isinstance(row.get("sentiment_score"), bool)
+                                    and re.fullmatch(r"(?:[0-9]{1,2}|100)", str(row.get("sentiment_score"))) is not None),
+            }
+            for key in ("analysis_summary", "trend_prediction", "operation_advice"):
+                checks[key] = isinstance(row.get(key), str) and bool(row[key].strip())
+            failures = [key for key, passed in checks.items() if not passed]
+        accept = not failures and finish == "stop"
+        logger.info("[LLM数组] count=%d single_object=%s identity_and_fields=%s unwrap=%s failed_checks=%s",
+                    len(rows), single, not failures, accept, ",".join(failures) or ("-" if accept else "finish"))
         return content.strip()[1:-1].strip() if accept else content
 
     def _record_analysis_validation(

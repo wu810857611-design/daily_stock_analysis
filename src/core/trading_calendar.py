@@ -400,6 +400,14 @@ def _session_open_close_for_today(
     )
 
 
+def market_session_close(market: str, market_now: datetime) -> Optional[datetime]:
+    """Return the exchange close (including short sessions), or no verified close."""
+    try:
+        return _session_open_close_for_today(market, market_now)[1]
+    except Exception:
+        return None
+
+
 def _phase_minutes(
     market: Optional[str],
     market_now: datetime,

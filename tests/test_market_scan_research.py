@@ -1344,3 +1344,46 @@ def test_third_same_day_filing_preserves_two_document_failures(isolated_sources,
     first, second, third = batch["items"]
     assert first["body_status"] == second["body_status"] == "empty_excerpt"
     assert third["excerpt"] == "有效的第三份"
+
+
+def test_previous_identity_is_only_a_hint_after_timeout(isolated_sources, monkeypatch):
+    from src.services.market_scan_research import _previous_issuer
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    start = now - timedelta(days=3)
+    code = CANDIDATE["code"]
+    query = {"symbol": code, "org_id": "fixture", "from": start.date().isoformat(),
+             "source": "https://www.cninfo.com.cn/new/hisAnnouncement/query", "to": now.date().isoformat()}
+    block = {"status": "no_results", "evidence_type": "official_announcement_index", "query": query}
+    for key, value in [("symbol", "000678"), ("source", "other"), ("to", start.date().isoformat()),
+                       ("from", now.date().isoformat()), ("org_id", "id,1")]:
+        assert not _previous_issuer({**block, "query": {**query, key: value}}, code, start, now)
+    previous = {"candidates": [{"code": code, "research_evidence": {"announcements": block}}]}
+    monkeypatch.setattr("src.services.market_scan_research.cninfo_issuer", hanging)
+    monkeypatch.setattr("src.services.market_scan_research.cninfo_issuers", hanging)
+    result = ScanResearchCollector(5, previous_scan=previous)(CANDIDATE)
+    assert result["announcements"]["issuer_id_source"] == "same_day_cninfo_query"
+    assert result["announcements"]["items"]
+    assert not any(e["provider"].startswith("cninfo:issuers:") for e in result["diagnostics"])
+
+
+def test_cross_listing_intraday_headlines_do_not_leak_into_a_shares():
+    from src.services.scan_news_fallbacks import _headline_issue
+    day = datetime(2026, 12, 24).date()
+    for title in ("江波龙(09976)午后跌超6%", "江波龙（09976.HK）涨近5.2％", "江波龙09976.HK涨3%"):
+        assert _headline_issue(title, "301308", day, day) == "other_listing_quote"
+        assert not _headline_issue(title, "HK09976", day, day)
+    assert not _headline_issue("江波龙(09976)发布业绩公告", "301308", day, day)
+
+
+def test_cross_listing_preserves_a_separable_issuer_event_once():
+    from src.services.scan_news_fallbacks import filter_close_listings, admit_news
+    from src.search_service import SearchResponse
+    now = datetime(2026, 12, 24, 18, tzinfo=ZoneInfo("Asia/Shanghai"))
+    row = SearchResult("为香港子公司9亿元授信提供最高额保证担保 江波龙(09976)午后跌超6%",
+                       "江波龙披露为子公司提供担保的进展公告。", "https://news.example.com/1", "媒体", now.isoformat())
+    items, _ = admit_news([row], "EastmoneyName", "301308", "江波龙", now, 3)
+    assert len(items) == 1 and "9亿元" in items[0]["title"] and "跌超" not in items[0]["title"]
+    results = {key: SearchResponse("", [row], "primary") for key in ("news", "risk")}
+    filtered = filter_close_listings(results, "301308", "江波龙", now, 3)
+    assert list(filtered) == ["news"] and "跌超" not in filtered["news"].results[0].title
+    assert "跌超" in row.title

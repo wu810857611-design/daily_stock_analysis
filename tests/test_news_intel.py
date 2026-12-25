@@ -52,6 +52,23 @@ class NewsIntelStorageTestCase(unittest.TestCase):
             success=True,
         )
 
+    def test_shared_url_is_available_for_both_listings_without_overwriting_the_first(self):
+        def save(code, title):
+            response = self._build_response([SearchResult(title, title, "https://news.example.com/shared", "test")])
+            return self.db.save_news_intel(code, "剑桥科技", "latest_news", code, response,
+                                           {"query_id": code, "requester_user_id": "private-" + code})
+        assert save("HK06166", "公司收购，港股上涨") == 1
+        assert save("603083", "公司收购") == 0
+        assert save("603083", "公司收购") == 0
+        with self.db.get_session() as session:
+            assert session.query(NewsIntel).count() == 1
+        for lookup in (self.db.get_recent_news, self.db.get_news_intel_by_query_id):
+            hk, = lookup("HK06166")
+            cn, = lookup("603083")
+            assert hk.code == "HK06166" and hk.requester_user_id == "private-HK06166"
+            assert cn.code == "603083" and cn.query_id == "603083" and cn.requester_user_id is None
+            assert cn.url == hk.url and cn.snippet == "公司收购" and hk.snippet.endswith("港股上涨")
+
     def test_save_news_intel_with_url_dedup(self) -> None:
         """相同 URL 去重，仅保留一条记录"""
         result = SearchResult(

@@ -3235,13 +3235,31 @@ _SELL_ACTION_FRACTIONS = {
 }
 
 
+def _decision_deadline(now: datetime, symbol: str, stored: Any = None) -> datetime:
+    local = now.astimezone(SHANGHAI_TZ)
+    if symbol.startswith("HK"):
+        from src.core.trading_calendar import market_session_close
+        # An unknown session cannot authorize a new alert or extend an old one.
+        close = market_session_close("hk", local) or local.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        close = datetime.combine(local.date(), datetime_time(15, 0), tzinfo=SHANGHAI_TZ)
+    return min(close, _parse_iso(stored) or close)
+
+
 def _decision_valid_until(now: datetime, symbol: str) -> str:
-    close_time = (
-        datetime_time(16, 0)
-        if symbol.startswith("HK")
-        else datetime_time(15, 0)
-    )
-    return _iso(datetime.combine(now.date(), close_time, tzinfo=SHANGHAI_TZ))
+    return _iso(_decision_deadline(now, symbol))
+
+
+def _expired_hk_decision(event: Mapping[str, Any], now: datetime) -> bool:
+    symbol = str(event.get("symbol") or "")
+    payload = event.get("payload") or {}
+    if not symbol.startswith("HK") or payload.get("kind") != "trade_decision":
+        return False
+    stamp = _parse_iso(payload.get("quote_time"))
+    deadline = _parse_iso(payload.get("valid_until"))
+    return (not stamp or not deadline or now >= _decision_deadline(now, symbol, deadline)
+            or default_phase_resolver("hk", now) not in _OPEN_PHASES
+            or not _hk_price_in_window(stamp, now, DEFAULT_FRESHNESS_SECONDS))
 
 
 def _shadow_strategy_quantity(
@@ -4415,6 +4433,9 @@ def render_outbox(
         display = f"{name} ({symbol})" if name else symbol
         payload = event.get("payload") or {}
         if payload.get("kind") == "trade_decision":
+            validity = payload.get("valid_until") or "仅限本交易日"
+            if symbol.startswith("HK"):
+                validity = _iso(_decision_deadline(now, symbol, validity))
             account_prefix = str(payload.get("account_prefix") or "")
             if account_prefix:
                 display = f"{account_prefix}{display}"
@@ -4448,7 +4469,7 @@ def render_outbox(
                         else "- 委托参考价：等待下一笔新鲜报价"
                     ),
                     f"- 失效条件：{payload.get('invalidation') or '等待新的可靠条件'}",
-                    f"- 有效期：{payload.get('valid_until') or '仅限本交易日'}",
+                    f"- 有效期：{validity}",
                     f"- 下一触发条件：{payload.get('next_trigger') or '等待新的可靠条件'}",
                     (
                         f"- 数据质量：{payload.get('data_quality') or 'unknown'}；"
@@ -4508,6 +4529,10 @@ def flush_outbox(
     # Defensive restart guard: an event retained by a prior failed delivery
     # must not be sent after a newer fresh quote has cleared its condition.
     _cancel_events_for_cleared_conditions(state, now=now)
+    _cancel_outbox_events(
+        state, now=now, predicate=lambda event: _expired_hk_decision(event, now),
+        reason="hk_decision_or_quote_expired",
+    )
     due: List[Dict[str, Any]] = []
     for event in state.get("outbox", []):
         if event_predicate is not None and not event_predicate(event):
@@ -5185,7 +5210,7 @@ def run_cycle(
 
     notified = flush_outbox(
         state,
-        now=now,
+        now=now + timedelta(seconds=time.monotonic() - cycle_start),
         sender=notification_sender,
         position_quantities=_delivery_position_quantities(
             shadow_state,

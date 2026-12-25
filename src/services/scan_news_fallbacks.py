@@ -1,5 +1,6 @@
 """Issuer news used when the configured search has no direct evidence."""
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
@@ -60,10 +61,11 @@ def rss_headlines(name, code, now, days):
 def _headline_issue(title, code, first_date, today):
     if re.search(r"股价行情[_|]|_讨论_资讯|股吧[_（(]|股票行情走势[_|]", title):
         return "quote_page"
-    if not re.search(r"股价|现价|下跌|上涨|涨幅|跌幅|融资净|融券|收盘|涨停|跌停", title):
+    if not re.search(r"股价|现价|下跌|上涨|涨幅|跌幅|融资净|融券|收盘|涨停|跌停|[涨跌](?:超|近|逾|约|达)?\s*\d+(?:\.\d+)?[%％]", title):
         return ""
-    listings = re.findall(r"[（(](?:HK)?(\d{5,6})(?:\.(?:HK|SH|SZ|BJ))?[）)]", title, re.I)
-    if listings and code.removeprefix("HK") not in listings:
+    listings = re.findall(r"[（(]\s*(?:HK|SH|SZ|BJ)?(\d{5,6})(?:\.(?:HK|SH|SZ|BJ))?\s*[）)]", title, re.I)
+    listings.extend(re.findall(r"(?<!\d)(\d{5,6})\.(?:HK|SH|SZ|BJ)(?![A-Za-z])", title, re.I))
+    if listings and set(listings) != {code.removeprefix("HK")}:
         return "other_listing_quote"
     # A publication timestamp can be fresh even when the quoted event is not.
     event = re.search(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日", title)
@@ -78,6 +80,50 @@ def _headline_issue(title, code, first_date, today):
         if not first_date <= when <= today:
             return "outside_event_window"
     return ""
+
+
+def listing_news(item, code, name, first_date, today):
+    """Keep an independently stated issuer event apart from another listing's price."""
+    issue = _headline_issue(item.title, code, first_date, today)
+    if issue == "other_listing_quote" and name:
+        prefix, marker, _ = item.title.partition(name)
+        prefix = prefix.strip(" ，,。|")
+        if (marker and re.search(r"担保|收购|回购|授信|增持|减持|分红", prefix)
+                and not re.search(r"[涨跌]|股价|现价|收盘", prefix)
+                and name in (item.snippet or "")):
+            item = replace(item, title=f"{name}：{prefix}")
+            issue = _headline_issue(item.title, code, first_date, today)
+    if issue:
+        return None, issue
+    if item.snippet:
+        # Do not turn a rejected multi-stock roundup into a direct headline
+        # by erasing the only evidence of its mixed subjects.
+        sentences = re.split(r"(?<=[。！？；\n])", item.snippet)
+        kept = [line for line in sentences
+                if _headline_issue(line, code, first_date, today) != "other_listing_quote"]
+        if len(kept) != len(sentences):
+            if not "".join(kept).strip():
+                return None, "other_listing_quote"
+            item = replace(item, snippet="".join(kept))
+    return item, ""
+
+
+def filter_close_listings(results, code, name, now, days):
+    """Apply the same market separation before formatting primary search results."""
+    seen = set()
+    filtered = {}
+    for dimension, response in results.items():
+        if not response or not response.success:
+            continue
+        kept = []
+        for item in response.results:
+            clean, _ = listing_news(item, code, name, now.date() - timedelta(days=max(days, 1) - 1), now.date())
+            if clean and (not clean.url or clean.url not in seen):
+                seen.add(clean.url)
+                kept.append(clean)
+        if kept:
+            filtered[dimension] = replace(response, results=kept)
+    return filtered
 
 
 def admit_news(items, provider, code, name, now, days):
@@ -113,7 +159,7 @@ def admit_news(items, provider, code, name, now, days):
         if stamp > now or stamp.date() < first_date:
             rejected["future" if stamp > now else "stale"] += 1
             continue
-        issue = _headline_issue(item.title, code, first_date, now.date())
+        item, issue = listing_news(item, code, name, first_date, now.date())
         if issue:
             rejected[issue] += 1
             continue
@@ -133,6 +179,7 @@ def admit_news(items, provider, code, name, now, days):
     unique = {}
     for item in direct:
         title = re.sub(r"\s+", "", item.title)
+        title = title.removesuffix("_主力研究")
         if title in unique:
             rejected["duplicate_title"] += 1
             if unique[title].snippet or not item.snippet:
