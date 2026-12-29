@@ -423,8 +423,13 @@ def announcement_excerpt(url: str, code: str, name: str, *, index_title: str = "
 
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in {
-        "static.cninfo.com.cn", "www.cninfo.com.cn", "www.hkexnews.hk", SZSE_ANNOUNCEMENT_HOST
+        "static.cninfo.com.cn", "www.cninfo.com.cn", "www.hkexnews.hk", "www.sse.com.cn", SZSE_ANNOUNCEMENT_HOST
     } or parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise AnnouncementEvidenceError("untrusted_announcement_document")
+    if parsed.hostname == "www.sse.com.cn" and (
+        not re.fullmatch(r"6[0-9]{5}", code) or not _SSE_DOCUMENT.fullmatch(parsed.path)
+        or parsed.query or parsed.fragment
+    ):
         raise AnnouncementEvidenceError("untrusted_announcement_document")
     if parsed.hostname == SZSE_ANNOUNCEMENT_HOST and (
         not _SZSE_PDF_PATH.fullmatch(parsed.path) or parsed.query or parsed.fragment
@@ -458,6 +463,8 @@ def announcement_excerpt(url: str, code: str, name: str, *, index_title: str = "
     identity_present = bool(re.search(
         rf"(?<![A-Za-z0-9]){re.escape(identity)}(?![A-Za-z0-9])", compact
     )) or bool(name and name in compact)
+    if parsed.hostname == "www.sse.com.cn":
+        identity_present = set(re.findall(r"(?:证券|股票)代码[:：]?([0-9]{6})(?![0-9])", compact[:600])) == {code}
     if code.startswith("HK") and re.fullmatch(r"[0-9]{5}", identity):
         # HK issuer headers commonly omit leading zeroes. PDF embedded fonts
         # can corrupt the surrounding label, so admit a short code-only header
@@ -487,3 +494,84 @@ def announcement_excerpt(url: str, code: str, name: str, *, index_title: str = "
             "extraction": "official_pdf_first_three_pages", "document_bytes": len(data),
             "text_extractor": text_extractor, "document_sha256": evidence["document_sha256"],
             "content_reviewed": False, "body_excerpt_available": True}
+
+
+_SSE_DOCUMENT = re.compile(r"/disclosure/listedinfo/announcement/(?:c/)?(?:new/)?(\d{4}-\d{2}-\d{2})/[\w.-]+\.pdf", re.I)
+_HK_DOCUMENT = re.compile(r"/listedco/listconews/sehk/\d{4}/\d{4}/\d+\.pdf", re.I)
+
+
+def _exchange_json(url, params, referer, *, callback=False):
+    import requests
+
+    record_isolated_phase("official_request_started")
+    with requests.get(url, params=params, headers={"Referer": referer}, stream=True,
+                      timeout=(2, 3), allow_redirects=False) as response:
+        raw = _official_body(response, "index").decode("utf-8-sig").strip()
+    if callback:
+        wrapped = re.fullmatch(r"callback\((.*)\);?", raw, re.S)
+        if wrapped:
+            raw = wrapped[1]
+    return json.loads(raw)
+
+
+def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> dict:
+    """Direct first-page fallback. Never infer HKEX's internal stock ID from a ticker."""
+    start = (now - timedelta(days=max_age_days)).date()
+    end = now.date()
+    rows = []
+    if re.fullmatch(r"HK[0-9]{5}", code):
+        target = code[2:]
+        root = "https://www1.hkexnews.hk/search/"
+        referer = root + "titlesearch.xhtml?lang=zh"
+        prefix = _exchange_json(root + "prefix.do", {
+            "callback": "callback", "lang": "ZH", "type": "A", "name": target, "market": "SEHK"
+        }, referer, callback=True)
+        ids = {str(item["i"]) for item in prefix["stockInfo"]
+               if str(item["c"]).strip() == target}
+        if len(ids) != 1 or not re.fullmatch(r"[1-9][0-9]*", next(iter(ids))):
+            raise AnnouncementEvidenceError("announcement_issuer_not_found")
+        url = root + "titleSearchServlet.do"
+        page = _exchange_json(url, {
+            "sortDir": "0", "sortByOptions": "DateTime", "category": "0", "market": "SEHK",
+            "stockId": ids.pop(), "documentType": "-1", "from": start.strftime("%Y%m%d"),
+            "to": end.strftime("%Y%m%d"), "title": "", "searchType": "1", "lang": "ZH", "rowRange": "30",
+        }, referer)
+        entries = json.loads(page["result"]) if isinstance(page["result"], str) else page["result"]
+        total = page["recordCnt"]
+        for item in entries:
+            path = item.get("FILE_LINK", "")
+            if not _HK_DOCUMENT.fullmatch(path) or str(item.get("STOCK_CODE", "")).strip() != target:
+                continue
+            stamp = datetime.strptime(item["DATE_TIME"].strip(), "%d/%m/%Y %H:%M")
+            if (start <= stamp.date() <= end and stamp <= now.replace(tzinfo=None)
+                    and f"/{stamp:%Y/%m%d}/" in path and item.get("TITLE")):
+                rows.append({"代码": target, "公告标题": item["TITLE"], "公告时间": stamp.isoformat(),
+                             "公告链接": "https://www.hkexnews.hk" + path})
+    elif re.fullmatch(r"6[0-9]{5}", code):
+        url = "https://query.sse.com.cn/security/stock/queryCompanyBulletinNew.do"
+        page = _exchange_json(url, {
+            "productId": code, "reportType": "ALL", "securityType": "0101,120100,020100,020200,120200",
+            "beginDate": start.isoformat(), "endDate": end.isoformat(), "isPagination": "true",
+            "pageHelp.pageSize": 30, "pageHelp.pageNo": 1, "pageHelp.beginPage": 1, "pageHelp.endPage": 1,
+        }, "https://www.sse.com.cn/disclosure/listedinfo/announcement/")
+        total = page["pageHelp"]["total"]
+        entries = page["result"]
+        for item in entries:
+            path = item.get("URL", "")
+            match = _SSE_DOCUMENT.fullmatch(path)
+            if not match or item.get("SECURITY_CODE") != code or not item.get("TITLE"):
+                continue
+            day = datetime.fromisoformat(item["SSEDATE"]).date()
+            if start <= day <= end and match[1] == day.isoformat():
+                rows.append({"代码": code, "公告标题": item["TITLE"], "公告时间": day.isoformat(),
+                             "公告链接": "https://www.sse.com.cn" + path})
+    else:
+        raise AnnouncementEvidenceError("announcement_query_identity_invalid")
+    if isinstance(total, str) and re.fullmatch(r"[0-9]{1,10}", total):
+        total = int(total)
+    if (not isinstance(entries, list) or type(total) is not int or total < 0 or len(entries) > min(total, 30)
+            or (total and not rows)):
+        raise AnnouncementEvidenceError("announcement_index_invalid_payload")
+    return {"rows": rows, "query": {"source": url, "symbol": code, "from": start.isoformat(),
+            "to": end.isoformat(), "page": 1, "page_size": 30, "total_announcements": total,
+            "returned_rows": len(rows), "has_more": total > len(entries), "coverage": "latest_page_sample"}}

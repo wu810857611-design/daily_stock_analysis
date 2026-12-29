@@ -2273,6 +2273,24 @@ class MarketScanService:
                     break
 
         membership = self._read_hk_membership_cache(now)
+        if (self.hk_close_membership_loader is not None
+                and now.astimezone(SHANGHAI_TZ).time() < wall_time(16, 10)):
+            # Resolve membership before targeted quotes, so additions get
+            # requested too. Never infer removal from a missing quote.
+            trade_date = now.astimezone(SHANGHAI_TZ).date()
+            remaining = min(self._stage_deadline, self._total_deadline) - self.monotonic()
+            if remaining > 1:
+                try:
+                    codes = run_isolated(lambda: self.hk_close_membership_loader(trade_date),
+                                         min(12.0, remaining / 3), network_timeout_seconds=6)
+                except ResearchCallError as exc:
+                    provider_errors.append(f"official_membership:{exc}")
+                else:
+                    details = {"membership_source": HK_MEMBERSHIP_SOURCE,
+                               "membership_fetched_at": _iso_datetime(now), "membership_age_hours": 0.0,
+                               **_membership_cache_warning(0, self.config.hk_membership_cache_max_age_hours)}
+                    self._write_hk_membership_cache(dict(details, membership_codes=sorted(codes)))
+                    membership = codes, details
         if membership is not None and self.hk_membership_snapshot_loader is not None:
             membership_codes, membership_metadata = membership
             for attempt in range(self.config.snapshot_retries):
@@ -3453,6 +3471,9 @@ class MarketScanService:
             operational_failures.append("hk_connect_snapshot_incomplete")
         if ranked and not review_complete:
             operational_failures.append("dual_model_review_incomplete")
+        if (MARKET_HK in enabled_markets and (l1.diagnostics.get("hk_membership_age_hours") or 0) >= 24
+                and l1.diagnostics.get("hk_membership_warning_level") == "none"):
+            operational_warnings.append("hk_connect_membership_not_refreshed_24h")
         membership_warning_level = str(
             l1.diagnostics.get("hk_membership_warning_level") or "none"
         )

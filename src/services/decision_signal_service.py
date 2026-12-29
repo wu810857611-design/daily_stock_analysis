@@ -754,12 +754,23 @@ class DecisionSignalService:
         metadata: Any,
     ) -> Optional[datetime]:
         base = to_utc_naive_datetime(created_at)
-        return cls._expires_at_from_base(
-            horizon=horizon,
-            market=market,
-            metadata=metadata,
-            base=base,
+        expiry = cls._expires_at_from_base(
+            horizon=horizon, market=market, metadata=metadata, base=base,
         )
+        if market == "hk" and horizon == "3d" and expiry is not None:
+            # A history-bound reference should cover at least the next HK
+            # session after a long closure. Never revive an expired DB row.
+            from src.core.trading_calendar import get_market_now, is_market_open, market_session_close
+
+            local = get_market_now("hk", base.replace(tzinfo=timezone.utc))
+            for offset in range(1, 7):
+                session = local + timedelta(days=offset)
+                if is_market_open("hk", session.date()):
+                    close = market_session_close("hk", session)
+                    if close:
+                        return max(expiry, close.astimezone(timezone.utc).replace(tzinfo=None))
+                    break
+        return expiry
 
     @staticmethod
     def _history_int(*values: Any, default: int) -> int:

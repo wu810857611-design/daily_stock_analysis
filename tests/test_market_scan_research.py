@@ -1464,3 +1464,31 @@ def test_stalled_issuer_leaves_time_for_verified_document_and_news(configured, m
     assert result["announcements"]["body_excerpt_count"] == 1
     assert 12 < elapsed[0] <= 16
     assert any(event["stage"] == "news" for event in result["diagnostics"])
+
+
+def test_cninfo_555_uses_direct_exchange_and_suppresses_duplicate_requests(isolated_sources, monkeypatch):
+    import requests
+    from src.services import market_scan_research as research
+    from src.services.research_execution import record_isolated_phase
+
+    def blocked(code):
+        record_isolated_phase("official_http_status_555")
+        raise requests.HTTPError("555")
+
+    def alternative(code, now, days):
+        return {"query": {"symbol": code}, "rows": [
+            {"代码": code, "公告时间": now.date().isoformat(), "公告标题": "公司公告",
+             "公告链接": f"https://www.sse.com.cn/disclosure/listedinfo/announcement/c/new/{now.date()}/abc.pdf"}
+        ]}
+
+    monkeypatch.setattr(research, "cninfo_issuer", blocked)
+    monkeypatch.setattr(research, "exchange_announcement_index", alternative)
+    monkeypatch.setattr(research, "announcement_excerpt",
+                        lambda *args: {"body_excerpt_available": True, "excerpt": "发行人正文摘录"})
+    collector = ScanResearchCollector(10)
+    for code in ["603259", "600571"]:
+        result = collector({**CANDIDATE, "code": code})
+        assert result["announcements"]["body_excerpt_count"] == 1
+        assert result["announcements"]["items"][0]["source"] == "sse"
+        attempts = [d["provider"] for d in result["diagnostics"] if d["provider"].startswith("cninfo:")]
+        assert attempts == (["cninfo:issuer_lookup:603259"] if code == "603259" else [])
