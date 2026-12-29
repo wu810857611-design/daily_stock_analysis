@@ -12,6 +12,8 @@ import logging
 import math
 import numbers
 import re
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -330,6 +332,27 @@ class AkshareFundamentalAdapter:
         # Scan research supplies a killable per-endpoint boundary. Ordinary
         # analysis retains its existing adapter behaviour.
         self.call_runner = call_runner
+        self._holdings_lock = threading.Lock()
+        self._holdings_cache = {}
+
+    def _quarter_holdings(self, quarter: str):
+        # One 10,000-row market report per quarter, not per symbol. The caller
+        # enforces its own deadline. A late worker may warm the next request.
+        if self.call_runner:
+            return self._call_df_candidates([("stock_institute_hold", {"symbol": quarter})])
+        # A stalled upstream must not accumulate more blocked worker threads.
+        if not self._holdings_lock.acquire(timeout=0.25):
+            return None, None, ["institution:report_pending"]
+        try:
+            cached = self._holdings_cache.get(quarter)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1], cached[2], []
+            frame, source, errors = self._call_df_candidates([("stock_institute_hold", {"symbol": quarter})])
+            if frame is not None and "证券代码" in frame and not errors:
+                self._holdings_cache = {quarter: (time.monotonic() + 900, frame, source)}
+            return frame, source, errors
+        finally:
+            self._holdings_lock.release()
 
     def _call_df_candidates(
         self,
@@ -537,7 +560,7 @@ class AkshareFundamentalAdapter:
             result["errors"].append("institution:missing_report_period")
             return
         quarter = f"{period.year}{period.month // 3}"
-        frame, source, errors = self._call_df_candidates([("stock_institute_hold", {"symbol": quarter})])
+        frame, source, errors = self._quarter_holdings(quarter)
         result["errors"].extend(errors)
         if frame is None or "证券代码" not in frame.columns:
             return

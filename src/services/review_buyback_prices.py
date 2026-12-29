@@ -26,7 +26,7 @@ _SCALAR = re.compile(
 _RANGE = re.compile(
     rf"(?:价格(?:区间|范围)?|(?:回购|购回|成交)价(?:格)?(?:区间|范围)?|每股(?:价格?)?"
     rf"|以(?={_NUMBER}[^,。]{{0,48}}?(?:回购|购回)))"
-    rf"\s*(?:约为|介于|为|在|从|约|[:=])?\s*\(?\s*(?P<low>{_NUMBER})\s*(?P<low_unit>{_PRICE_UNIT})?(?:/股)?"
+    rf"\s*(?:约为|介于|介乎|为|在|从|约|[:=])?\s*\(?\s*(?P<low>{_NUMBER})\s*(?P<low_unit>{_PRICE_UNIT})?(?:/股)?"
     rf"\s*[-–—~～至到]\s*(?P<high>{_NUMBER})\s*(?P<high_unit>{_PRICE_UNIT})?(?:/股)?", re.I,
 )
 _DATE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]?|(\d{4})-(\d{2})-(\d{2})")
@@ -292,6 +292,17 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
             for day, average in _hk_disclosed_averages(text, published):
                 observations[day, "HKD"]["average", True].add(average)
         day = _day_of_source(text, published)
+        if not official and not day and str(candidate.get("code", "")).startswith("HK"):
+            # A dispatch can lead with its publication date. Bind only a
+            # separate dated fill in the issuer's body, never the dateline.
+            headline, _, body = text.partition("\n")
+            if not _DATE.search(headline):
+                lead = re.match(r"^(?:\d{4}年)?\d{1,2}月\d{1,2}日[，,]\s*", body)
+                if lead and _day_of_source(lead[0], published) == published[:10]:
+                    fill = body[lead.end():]
+                    if re.search(r"\d{1,2}月\d{1,2}日,?(?:公司)?(?:斥资|耗资|回购|购回)", fill):
+                        day = _day_of_source(fill, published)
+                        text = fill
         if official and not day and not background and re.fullmatch(r"\d{6}", str(candidate.get("code", ""))):
             # Only use an explicit issuer execution, never the board approval
             # or signature date of a multi-date mainland disclosure.
@@ -345,6 +356,11 @@ def buyback_price_evidence(candidate: Mapping[str, Any]) -> list[dict]:
                     if len(known) == 1:
                         row[role] = next(iter(known))
                     break
+        if "low" in row and "high" in row and row["low"] > row["high"]:
+            continue
+        if "average" in row and (row.get("low", 0) > row["average"] + 0.005
+                                 or row.get("high", math.inf) < row["average"] - 0.005):
+            row.pop("average")
         rows.append(row)
     return rows
 
@@ -424,6 +440,7 @@ def buyback_price_errors(text: str, field: str, records: list[dict], as_of: str 
                     continue
             errors.append({
                 "field": "buyback_" + role, "text_field": field, "claim": match[0],
+                "claim_context": sentence[max(0, match.start() - 100):match.end() + 36],
                 "error": "buyback_price_mismatch" if expected is not None else "unsupported_buyback_price",
                 "expected": expected, "observed": observed, "date": source.get("date"), "currency": source.get("currency"),
             })

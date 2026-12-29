@@ -41,3 +41,21 @@ def test_official_eligible_stock_roster(fault):
             parse_membership(sh, sz, stream.getvalue(), day)
     else:
         assert parse_membership(sh, sz, stream.getvalue(), day) == {"HK00123"}
+
+
+def test_alternate_published_table_requires_complete_same_day_cross_check():
+    day = date(2026, 12, 29)
+    page = """更新日期：2026-12-29<table>
+    <tr><th>证券代码</th><th>英文简称</th><th>中文简称(参考)</th><th>品种</th></tr>
+    <tr><td>01440</td><td>SH</td><td>公司</td><td>股票</td></tr>
+    <tr><td>02800</td><td>ETF</td><td>基金</td><td>ETF</td></tr></table>"""
+    sz = [{"data": [{"zqdm": c} for c in ["01440", "02800"]], "metadata": {
+        "tabkey": "tab1", "catalogid": "SGT_GGTBDQD", "subname": day.isoformat(), "recordcount": 2}}]
+    assert parse_membership(page.encode(), sz, None, day) == {"HK01440"}
+    for bad in [page.replace("12-29", "12-28"), page.replace("01440", "02963"),
+                page.replace("股票", "?"), page.split("<tr><td>02800")[0]]:
+        with pytest.raises(ValueError):
+            parse_membership(bad.encode(), sz, None, day)
+    sz[0]["data"].pop()
+    with pytest.raises(ValueError):
+        parse_membership(page.encode(), sz, None, day)

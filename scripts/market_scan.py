@@ -450,6 +450,10 @@ def _review_retry_feedback(
             if field in {"buyback_low", "buyback_high", "buyback_average"} and kind in {
                 "buyback_price_mismatch", "unsupported_buyback_price",
             }:
+                if kind == "unsupported_buyback_price":
+                    feedback.setdefault("omit_buyback_prices", {})[code] = (
+                        "该标的本次复核只保留可核实的回购事件和风险，删除全部回购价格、区间和均价，禁止据总额推算。"
+                    )
                 # Only program-derived price/date/currency, never the model's prose.
                 source = next((record for record in contract.get("buyback_prices", [])
                                if record["date"] == error.get("date") and record["currency"] == error.get("currency")), {})
@@ -1519,7 +1523,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hk_connect_snapshot_loader=default_hk_connect_snapshot_loader,
         hk_all_snapshot_loader=default_hk_all_snapshot_loader,
         hk_membership_snapshot_loader=default_hk_membership_snapshot_loader,
-        hk_close_membership_loader=load_hk_close_membership if args.slot == "close" else None,
+        hk_close_membership_loader=load_hk_close_membership,
         hk_close_bulk_loader=load_hkex_daily_quotes if args.slot == "close" else None,
         hk_close_confirmation_loader=load_confirmed_hk_closes if args.slot == "close" else None,
         hk_gap_snapshot_loader=load_sina_hk_membership_snapshot,

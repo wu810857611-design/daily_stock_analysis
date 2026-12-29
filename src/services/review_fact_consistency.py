@@ -161,7 +161,7 @@ def _relative_range(match: re.Match, prefix: str, suffix: str) -> bool:
 
 
 _WIRE_QUOTE = (
-    r"(盘中[涨跌](?:超)?\d+(?:\.\d+)?[%％][，,]\s*截至发稿[，,]?\s*"
+    r"((?:盘中|早盘|午后)[涨跌](?:超)?\d+(?:\.\d+)?[%％][，,]\s*截至发稿[，,]?\s*"
     r"[涨跌]\d+(?:\.\d+)?[%％][，,]?\s*报\d+(?:\.\d+)?港元)[，,]\s*"
 )
 
@@ -182,7 +182,7 @@ def _wire_turnover(item: Mapping, code: str, name: str, snapshot: str, records: 
     if not published.tzinfo or not fetched.tzinfo or published > fetched:
         return
     if (published.utcoffset() != timedelta(hours=8) or published.date() != fetched.date()
-            or not re.match(rf"^{re.escape(name)}[（(]{code[2:]}(?:\.HK)?[)）]盘中", str(item.get("title") or ""))):
+            or not re.match(rf"^{re.escape(name)}[（(]{code[2:]}(?:\.HK)?[)）](?:盘中|早盘|午后)", str(item.get("title") or ""))):
         return
     lead = re.split(r"[。；;！？\n]", str(item.get("snippet") or ""), maxsplit=1)[0]
     trade = re.fullmatch(
@@ -386,6 +386,17 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
     """Resolve a metric in one dated clause. None means live, empty means unverified."""
     clause = re.split(r"[。！？；;\n]", prefix)[-1]
     if field == "amount" and code.startswith("HK"):
+        summary = re.fullmatch(
+            r"\s*([^（）()，,。；;\s]{1,30}?)(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})"
+            r"新闻记录盘中([涨跌]\d+(?:\.\d+)?[%％]报\d+(?:\.\d+)?港元)[、，,]\s*", clause,
+        )
+        if summary:
+            stamp = summary[2] + "T" + summary[3]
+            values = records.get(("wire_amount", (summary[1], stamp)), set())
+            if summary[2] != cutoff or len(values) != 1 or re.match(r"[，,]*\s*(?:为)?收盘", suffix):
+                return set()
+            quote, amount = next(iter(values))
+            return {amount} if quote.endswith("截至发稿" + _wire_quote_key(summary[4])) else set()
         wire = re.search(
             r"新闻[（(]([^（）()，,。；;\s]{1,30}?)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})[）)][：:]"
             r"\s*" + _WIRE_QUOTE + r"$", clause,
@@ -614,6 +625,8 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                     currency = match.group(3)
                 else:
                     valid = _prose_matches(field, reference, value, literal)
+                    if closing_price and "约" not in match[0]:
+                        valid = valid and abs(reference - value) <= 0.0051
                     currency = match.group(2) if field == "price" else None
                 if field == "change_pct" and direction:
                     if direction * reference < 0 or (direction > 0 and value < 0):

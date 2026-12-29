@@ -19,7 +19,7 @@ from src.services.scan_news_fallbacks import admit_news, issuer_news_sources
 from src.services.research_execution import ResearchCallError, run_isolated
 from src.services.research_evidence import (
     announcement_document_url, announcement_excerpt, cninfo_issuer, cninfo_announcement_index, cninfo_issuers, recent_valuation,
-    SZSE_ANNOUNCEMENT_HOST, hk_period_evidence, szse_announcement_index, szse_stock_code,
+    SZSE_ANNOUNCEMENT_HOST, exchange_announcement_index, hk_period_evidence, szse_announcement_index, szse_stock_code,
 )
 
 
@@ -196,6 +196,7 @@ def _previous_issuer(block: Any, code: str, start: datetime, now: datetime) -> s
 class ScanResearchCollector:
     def __init__(self, timeout_seconds: float = 30.0, *, previous_scan: Mapping | None = None) -> None:
         self.timeout_seconds = timeout_seconds
+        self._cninfo_retry_at = 0.0
         rows = (previous_scan or {}).get("candidates")
         self._previous = {
             row["code"]: row["research_evidence"]
@@ -364,6 +365,7 @@ class ScanResearchCollector:
             org_id = None
             index = None
             source = "cninfo"
+            exchange_index = None
             if shenzhen:
                 exchange_key = f"szse:announcements:{code}:{now.date()}"
                 # Bound the exchange attempt even on a stalled socket. Leave
@@ -382,48 +384,78 @@ class ScanResearchCollector:
                 except ResearchCallError as exc:
                     errors.append(f"szse_announcements:{exc.error_class}")
             if index is None:
-                # Reserve time for the directory and document if issuer lookup stalls.
                 try:
-                    identity_budget = ResearchBudget(
-                        max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
-                        retry_max=1, request_timeout=budget.request_timeout,
-                    )
-                    org_id = cached_call(identity_budget, lambda: cninfo_issuer(code),
-                                         f"cninfo:issuer_lookup:{code}", reserve_for_fallback=False)
-                except ResearchCallError as exc:
-                    if exc.error_class == "announcement_issuer_identity_ambiguous":
-                        raise
-                    errors.append(f"announcement_issuer_lookup:{exc.error_class}")
-                    if exc.error_class in {"TimeoutError", "ReadTimeout", "ConnectTimeout"} and not offshore:
-                        org_id = _previous_issuer(self._previous.get(code, {}).get("announcements"), code, earliest, now)
-                        if org_id:
-                            recent["issuer_id_source"] = "same_day_cninfo_query"
-                if not offshore:
-                    budget.deadline = max(budget.deadline, document_deadline)
-                if org_id is None:
-                    issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
-                                          f"cninfo:issuers:{'hke' if offshore else 'szse'}")
-                    org_id = issuers.get(target)
-                if not org_id:
-                    raise ResearchCallError("announcement_issuer_not_found")
-                announcement_key = f"cninfo:announcements:{code}:{now.date()}"
-                index = cached_call(budget, lambda: cninfo_announcement_index(
-                    code, org_id, now, config.news_max_age_days), announcement_key)
-                # Query one *disjoint* older page only for a verified empty
-                # response. Never mask a failed lookup or rejected current row.
-                older_days = _BACKGROUND_DAYS - config.news_max_age_days - 1
-                if (older_days >= 0 and not index["rows"] and index["query"].get("total_announcements") == 0
-                        and not index["query"].get("has_more")):
-                    recent.update(status="no_results", query=index["query"], body_excerpt_count=0)
-                    self._cache.pop(announcement_key, None)
-                    announcements = {"status": "unavailable", "evidence_type": "historical_context_only",
-                                     "content_reviewed": False, "items": [], "rejected_rows": []}
-                    background["historical_announcements"] = announcements
-                    announcement_key = f"cninfo:background:{code}:{previous_end.date()}:{older_days}"
+                    if time.monotonic() < self._cninfo_retry_at:
+                        raise ResearchCallError("cninfo_555_cooldown")
+                    # Reserve time for the directory and document if issuer lookup stalls.
+                    try:
+                        identity_budget = ResearchBudget(
+                            max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
+                            retry_max=1, request_timeout=budget.request_timeout,
+                        )
+                        org_id = cached_call(identity_budget, lambda: cninfo_issuer(code),
+                                             f"cninfo:issuer_lookup:{code}", reserve_for_fallback=False)
+                    except ResearchCallError as exc:
+                        if exc.error_class == "announcement_issuer_identity_ambiguous":
+                            raise
+                        errors.append(f"announcement_issuer_lookup:{exc.error_class}")
+                        if any(phase.get("phase") == "official_http_status_555"
+                               for phase in (events[-1] if events else {}).get("execution", {}).get("phases", [])):
+                            raise
+                        if exc.error_class in {"TimeoutError", "ReadTimeout", "ConnectTimeout"} and not offshore:
+                            org_id = _previous_issuer(self._previous.get(code, {}).get("announcements"), code, earliest, now)
+                            if org_id:
+                                recent["issuer_id_source"] = "same_day_cninfo_query"
+                    if not offshore:
+                        budget.deadline = max(budget.deadline, document_deadline)
+                    if org_id is None:
+                        issuers = cached_call(budget, lambda: cninfo_issuers(offshore),
+                                              f"cninfo:issuers:{'hke' if offshore else 'szse'}")
+                        org_id = issuers.get(target)
+                    if not org_id:
+                        raise ResearchCallError("announcement_issuer_not_found")
+                    announcement_key = f"cninfo:announcements:{code}:{now.date()}"
                     index = cached_call(budget, lambda: cninfo_announcement_index(
-                        code, org_id, previous_end, older_days), announcement_key)
-            hosts = ({SZSE_ANNOUNCEMENT_HOST} if source == "szse" else
-                     {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"})
+                        code, org_id, now, config.news_max_age_days), announcement_key)
+                    # Query one *disjoint* older page only for a verified empty
+                    # response. Never mask a failed lookup or rejected current row.
+                    older_days = _BACKGROUND_DAYS - config.news_max_age_days - 1
+                    if (older_days >= 0 and not index["rows"] and index["query"].get("total_announcements") == 0
+                            and not index["query"].get("has_more")):
+                        recent.update(status="no_results", query=index["query"], body_excerpt_count=0)
+                        self._cache.pop(announcement_key, None)
+                        announcements = {"status": "unavailable", "evidence_type": "historical_context_only",
+                                         "content_reviewed": False, "items": [], "rejected_rows": []}
+                        background["historical_announcements"] = announcements
+                        announcement_key = f"cninfo:background:{code}:{previous_end.date()}:{older_days}"
+                        index = cached_call(budget, lambda: cninfo_announcement_index(
+                            code, org_id, previous_end, older_days), announcement_key)
+                except ResearchCallError as exc:
+                    if background or exc.error_class not in {
+                        "cninfo_555_cooldown", "TimeoutError", "ReadTimeout", "ConnectTimeout",
+                        "ConnectionError", "HTTPError", "RemoteDisconnected", "TransientProviderError",
+                    }:
+                        raise
+                    errors.append(f"cninfo_index:{exc.error_class}")
+                    if any(phase.get("phase") == "official_http_status_555"
+                           for event in events if event["provider"].startswith("cninfo:")
+                           for phase in event.get("execution", {}).get("phases", [])):
+                        self._cninfo_retry_at = time.monotonic() + 120
+                    if shenzhen:
+                        if not exchange_index or exchange_index.get("query", {}).get("total_announcements") != 0:
+                            raise
+                        index, source, announcement_key = exchange_index, "szse", exchange_key
+                    elif offshore or re.fullmatch(r"6[0-9]{5}", code):
+                        source = "hkex" if offshore else "sse"
+                        announcement_key = f"{source}:announcements:{code}:{now.date()}"
+                        budget.deadline = max(budget.deadline, document_deadline)
+                        index = cached_call(budget, lambda: exchange_announcement_index(
+                            code, now, config.news_max_age_days), announcement_key)
+                    else:
+                        raise
+            hosts = {"szse": {SZSE_ANNOUNCEMENT_HOST}, "sse": {"www.sse.com.cn"},
+                     "hkex": {"www.hkexnews.hk"},
+                     "cninfo": {"www.cninfo.com.cn", "static.cninfo.com.cn", "www.hkexnews.hk"}}[source]
             announcements["query"] = index["query"]
             items = []
             boundary_items = []

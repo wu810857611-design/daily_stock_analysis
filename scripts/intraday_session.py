@@ -2479,6 +2479,30 @@ def _normalise_candidate_plan_payload(
     )
 
 
+def _check_overnight_membership(plans, generated_at, current):
+    """Limit yesterday's HK entry plans to today's verified southbound stocks."""
+    from src.services.hk_connect_membership import load_membership
+    from src.services.research_execution import ResearchCallError, run_isolated
+
+    day = current.astimezone(SHANGHAI_TZ).date()
+    if not generated_at or generated_at.astimezone(SHANGHAI_TZ).date() == day:
+        return plans
+
+    def symbol(plan):
+        return str(plan.get("code") or plan.get("symbol") or "").upper()
+
+    if not any(symbol(plan).startswith("HK") for plan in plans):
+        return plans
+    try:
+        eligible = run_isolated(lambda: load_membership(day), 10.0, network_timeout_seconds=5)
+    except ResearchCallError:
+        eligible = set()
+    kept = [plan for plan in plans if not symbol(plan).startswith("HK") or symbol(plan) in eligible]
+    if len(kept) != len(plans):
+        print(f"港股通隔夜计划未通过当日成分核验，暂停 {len(plans) - len(kept)} 项", flush=True)
+    return kept
+
+
 def read_candidate_plan_snapshot(
     path: Optional[Path], *, now: Optional[datetime] = None
 ) -> CandidatePlanFileSnapshot:
@@ -5904,6 +5928,9 @@ def run_session(
         candidate_plans_path, now=started
     )
     scanner_candidate_plans = list(candidate_file_snapshot.plans)
+    if candidate_file_snapshot.scan_artifact:
+        scanner_candidate_plans = _check_overnight_membership(
+            scanner_candidate_plans, candidate_file_snapshot.generated_at, started)
     fixed_watch_candidate_plans = load_fixed_watch_candidate_plans(
         database_path,
         now=started,
@@ -6117,6 +6144,9 @@ def run_session(
                     scanner_candidate_plans = (
                         list(refreshed.plans) if trusted_refresh else []
                     )
+                    if trusted_refresh and refreshed.scan_artifact:
+                        scanner_candidate_plans = _check_overnight_membership(
+                            scanner_candidate_plans, refreshed.generated_at, now)
                     candidate_plans = _merge_candidate_plan_sources(
                         scanner_candidate_plans, fixed_watch_candidate_plans
                     )
