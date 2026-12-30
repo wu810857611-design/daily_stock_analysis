@@ -3290,6 +3290,22 @@ class DataFetcherManager:
                     supplement_errors[section].append(error)
                     supplement_sources[section] = self._normalize_source_chain([], section, "failed", elapsed)
 
+            # A timed-out quarterly report may have finished during earnings.
+            # Keep the initial error for audit, never start another provider request.
+            if (not institution_payload and remaining_seconds > 0 and any(
+                    err in ("institution:report_pending", "fundamental_institution timeout")
+                    for err in supplement_errors["institution"])):
+                cached = getattr(self._fundamental_adapter, "cached_institution", None)
+                if callable(cached):
+                    late, _, elapsed = self._run_with_timeout(
+                        lambda: cached(stock_code, period), min(0.2, remaining_seconds), "cached_institution",
+                    )
+                    _consume_budget(elapsed)
+                    if isinstance(late, dict) and late.get("institution"):
+                        institution_payload.update(late["institution"])
+                        supplement_sources["institution"].extend(self._normalize_source_chain(
+                            late["source_chain"], "cached_institution", "ok", elapsed))
+
         # Derive TTM dividend yield from already-fetched quote price; avoid extra quote calls.
         earnings_extra_errors: List[str] = []
         dividend_payload = earnings_payload.get("dividend")

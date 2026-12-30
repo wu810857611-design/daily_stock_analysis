@@ -200,6 +200,27 @@ def _wire_turnover(item: Mapping, code: str, name: str, snapshot: str, records: 
 
 # Only admit source-specific figures with an identifiable issuer, date and unit.
 # These values never replace numeric_facts in the required snapshot echo.
+_ABNORMAL_WINDOW = (
+    r"异常期间\s*(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*至\s*"
+    r"(?:(\d{4})年)?(?:(\d{1,2})月)?(\d{1,2})日?\s*[，,]?\s*(?:期间)?"
+)
+
+
+def _window_dates(match: re.Match, cutoff: str):
+    y1, m1, d1, y2, m2, d2 = match.groups()[:6]
+    try:
+        current = date.fromisoformat(cutoff)
+        end = date(int(y2 or current.year), int(m2 or m1), int(d2))
+        if not y2 and end > current:
+            end = end.replace(year=end.year - 1)
+        start = date(int(y1 or end.year - (int(m1) > end.month)), int(m1), int(d1))
+        if start < end <= current:
+            return start, end
+    except ValueError:
+        pass
+    return None
+
+
 def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
     facts = candidate.get("facts") or {}
     research = candidate.get("research_evidence") or {}
@@ -336,6 +357,20 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                         records.setdefault((kind, day), set()).add(value)
                         if kind == "change_pct":
                             records.setdefault(("closing_change", day), set()).add(value)
+                    else:
+                        # The immediately following period belongs to this issuer
+                        # only when the entire closing sentence was recognized.
+                        period = re.match(
+                            r"。\s*" + _ABNORMAL_WINDOW + r"(涨幅|跌幅|涨跌幅)([+-]?\d+(?:\.\d+)?)%",
+                            snippet[row.end():],
+                        )
+                        interval = _window_dates(period, day.isoformat()) if period else None
+                        if interval and interval[1] == day:
+                            change = float(period[8])
+                            if period[7] == "跌幅":
+                                change = -abs(change)
+                            if period[7] != "涨幅" or change >= 0:
+                                records.setdefault(("period_change", interval), set()).add(change)
                 continue
             if amounts:
                 records.setdefault((field, day), set()).update(amounts)
@@ -385,6 +420,13 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
                   same_day: bool = False, code: str = "") -> set[float] | None:
     """Resolve a metric in one dated clause. None means live, empty means unverified."""
     clause = re.split(r"[。！？；;\n]", prefix)[-1]
+    if field == "change_pct" and "异常期间" in clause:
+        period = re.search(_ABNORMAL_WINDOW + r"$", clause)
+        if period:
+            if (_FOREIGN.search(clause) or any(
+                    token != code for token in re.findall(r"(?<![\d.])\d{6}(?!\d)", clause))):
+                return set()
+            return records.get(("period_change", _window_dates(period, cutoff)), set())
     if field == "amount" and code.startswith("HK"):
         summary = re.fullmatch(
             r"\s*([^（）()，,。；;\s]{1,30}?)(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})"
@@ -523,7 +565,9 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                 if (field == "change_pct"
                         and match.group("label") in {"日涨", "日跌", "日涨幅", "日跌幅", "日涨跌幅", "日涨跌"}):
                     horizon = _MOMENTUM_WINDOW.search(prefix)
-                    if horizon and not re.search(
+                    if re.search(_ABNORMAL_WINDOW + r"$", prefix):
+                        pass  # The final 日 belongs to a calendar date, not a momentum horizon.
+                    elif horizon and not re.search(
                             r"(?:月|年|[./\-]|第|截至|截止|于|周[一二三四五六日])\s*$", prefix[:horizon.start()]
                     ):
                         momentum_field = "momentum" + horizon["days"]
