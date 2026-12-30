@@ -35,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from data_provider.akshare_compat import AkshareAPIUnavailable, resolve_akshare_api
+from src.services.announcement_gate import hk_announcement_lookup_failed
 from src.services.position_sizing_policy import (
     STANDARD_TIER,
     classify_opportunity,
@@ -3238,8 +3239,10 @@ class MarketScanService:
                 float(evidence_contract["data_quality"]),
             )
             plan = candidate.get("plan") or {}
+            disclosure_failed = hk_announcement_lookup_failed(code, evidence_contract.get("research_evidence"))
             actionable = bool(
-                review_complete
+                not disclosure_failed
+                and review_complete
                 and eligible_consensus
                 and not hard_risk
                 and candidate_snapshot_complete
@@ -3333,6 +3336,8 @@ class MarketScanService:
                 count_candidate_rejection("model_reject_veto", candidate_market)
             elif any((r.get("numeric_consistency") or {}).get("status") == "inconsistent" for r in (qwen, deepseek)):
                 count_candidate_rejection("numeric_fact_inconsistent", candidate_market)
+            elif disclosure_failed:
+                count_candidate_rejection("hk_announcement_lookup_failed", candidate_market)
             elif disagreement:
                 if (
                     one_pass_one_watch

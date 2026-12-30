@@ -4,7 +4,6 @@ from datetime import date
 from io import BytesIO
 import re
 
-from openpyxl import load_workbook
 import requests
 
 
@@ -36,7 +35,11 @@ def parse_membership(shanghai, shenzhen, workbook: bytes | None, trade_date: dat
     if meta["catalogid"] != SZ_PARAMS["CATALOGID"] or meta["subname"] != day:
         raise ValueError("Shenzhen eligible list date or catalog mismatch")
     first_page = [row["zqdm"] for row in table["data"]]
-    codes = first_page if workbook is None else _export_codes(meta, workbook)
+    try:
+        codes = first_page if workbook is None else _export_codes(meta, workbook)
+    except ImportError:
+        # A complete JSON roster can stand alone, a truncated page cannot.
+        codes = first_page
     if (not first_page or len(codes) != meta["recordcount"] or len(codes) != len(set(codes))
             or codes[:len(first_page)] != first_page):
         raise ValueError("incomplete Shenzhen eligible list")
@@ -67,6 +70,8 @@ def _security_types(shanghai, day):
 
 
 def _export_codes(meta, workbook):
+    from openpyxl import load_workbook
+
     book = load_workbook(BytesIO(workbook), read_only=True)
     try:
         sheet = book[meta["name"]]

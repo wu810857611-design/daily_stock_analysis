@@ -95,6 +95,20 @@ def _safe_datetime(value: Any) -> Optional[datetime]:
         return None
 
 
+def _holding_code(value: Any) -> str:
+    # A numeric column can lose leading zeros or acquire a .0 suffix.
+    raw = _safe_str(value).upper()
+    match = re.fullmatch(r"([0-9]{1,6})(?:\.0+)?", raw)
+    if match:
+        return match[1].zfill(6)
+    tagged = re.fullmatch(r"(SH|SZ|BJ)([0-9]{6})|([0-9]{6})\.(SH|SZ|BJ)", raw)
+    if tagged:
+        code, exchange = tagged[2] or tagged[3], tagged[1] or tagged[4]
+        if code.startswith({"SH": ("6",), "SZ": ("0", "3"), "BJ": ("4", "8", "92")}[exchange]):
+            return code
+    return ""
+
+
 def _normalize_code(raw: Any) -> str:
     s = _safe_str(raw).upper()
     if "." in s:
@@ -552,7 +566,8 @@ class AkshareFundamentalAdapter:
                 result["earnings"]["dividend"] = dividend_payload
                 result["source_chain"].append(f"dividend:{dividend_source}")
 
-    def _add_institution(self, stock_code: str, report_date: Optional[str], result: dict) -> None:
+    def _add_institution(self, stock_code: str, report_date: Optional[str], result: dict,
+                         *, cached_only: bool = False) -> None:
         # AkShare's no-argument endpoints default to an unrelated period or
         # security. Ratings and household counts are not holding changes.
         period = _safe_datetime(report_date)
@@ -560,12 +575,19 @@ class AkshareFundamentalAdapter:
             result["errors"].append("institution:missing_report_period")
             return
         quarter = f"{period.year}{period.month // 3}"
-        frame, source, errors = self._quarter_holdings(quarter)
-        result["errors"].extend(errors)
+        if cached_only:
+            cached = self._holdings_cache.get(quarter)
+            if not cached or time.monotonic() >= cached[0]:
+                return
+            _, frame, source = cached
+        else:
+            frame, source, errors = self._quarter_holdings(quarter)
+            result["errors"].extend(errors)
         if frame is None or "证券代码" not in frame.columns:
             return
-        rows = frame.loc[frame["证券代码"].astype(str).map(_normalize_code) == _normalize_code(stock_code)]
-        if len(rows) != 1:
+        target = _holding_code(stock_code)
+        rows = frame.loc[frame["证券代码"].map(_holding_code) == target]
+        if not target or len(rows) != 1:
             result["errors"].append("institution:unverified_issuer")
             return
         row = rows.iloc[0]
@@ -578,6 +600,12 @@ class AkshareFundamentalAdapter:
         if result["institution"]:
             result["institution"]["report_date"] = period.date().isoformat()
             result["source_chain"].append(f"institution:{source}:{quarter}")
+
+    def cached_institution(self, stock_code: str, report_date: str) -> dict:
+        """Recheck a late quarterly report without a lock wait or a second download."""
+        result = {"institution": {}, "source_chain": [], "errors": []}
+        self._add_institution(stock_code, report_date, result, cached_only=True)
+        return result
 
     def get_supplement(self, stock_code: str, section: str, report_date: Optional[str]) -> dict:
         # Allocate independent containers: a timed-out worker can finish late

@@ -70,6 +70,7 @@ from scripts.generate_longbridge_oauth_token import (  # noqa: E402
     _package_rows,
 )
 from scripts.normalize_stock_list import canonical_symbol, normalize_stock_list  # noqa: E402
+from src.services.announcement_gate import hk_announcement_lookup_failed  # noqa: E402
 from src.services.position_sizing_policy import (  # noqa: E402
     DEFAULT_OPPORTUNITY_TIER,
     POSITION_STEP_FRACTION,
@@ -2406,6 +2407,9 @@ def _normalise_candidate_plan_payload(
         )
         trusted_candidate = bool(
             trusted_scan
+            and not hk_announcement_lookup_failed(
+                candidate.get("code") or candidate.get("symbol"), candidate.get("research_evidence")
+            )
             and candidate.get("eligible_for_intraday_review") is True
             and candidate.get("review_complete") is True
             and candidate.get("action") == "conditional_buy"
@@ -2481,9 +2485,6 @@ def _normalise_candidate_plan_payload(
 
 def _check_overnight_membership(plans, generated_at, current):
     """Limit yesterday's HK entry plans to today's verified southbound stocks."""
-    from src.services.hk_connect_membership import load_membership
-    from src.services.research_execution import ResearchCallError, run_isolated
-
     day = current.astimezone(SHANGHAI_TZ).date()
     if not generated_at or generated_at.astimezone(SHANGHAI_TZ).date() == day:
         return plans
@@ -2494,8 +2495,12 @@ def _check_overnight_membership(plans, generated_at, current):
     if not any(symbol(plan).startswith("HK") for plan in plans):
         return plans
     try:
-        eligible = run_isolated(lambda: load_membership(day), 10.0, network_timeout_seconds=5)
-    except ResearchCallError:
+        from src.services.hk_connect_membership import load_membership
+        from src.services.research_execution import run_isolated
+
+        eligible = set(run_isolated(lambda: load_membership(day), 10.0, network_timeout_seconds=5))
+    except Exception as exc:
+        print(f"港股通名单核验不可用：{type(exc).__name__}", flush=True)
         eligible = set()
     kept = [plan for plan in plans if not symbol(plan).startswith("HK") or symbol(plan) in eligible]
     if len(kept) != len(plans):

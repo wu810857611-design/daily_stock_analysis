@@ -514,6 +514,52 @@ def _exchange_json(url, params, referer, *, callback=False):
     return json.loads(raw)
 
 
+def _hkex_stock_id(payload, target):
+    rows = payload.get("stockInfo") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        record_isolated_phase("hkex_missing_stock_info")
+        raise AnnouncementEvidenceError("announcement_hkex_prefix_schema")
+    if rows and not any(isinstance(row, dict) and any(k in row for k in ("c", "stockCode", "STOCK_CODE"))
+                        for row in rows):
+        record_isolated_phase("hkex_missing_stock_code")
+        raise AnnouncementEvidenceError("announcement_hkex_prefix_schema")
+    ids = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_codes = [str(row[key]).strip() for key in ("c", "stockCode", "STOCK_CODE") if key in row]
+        codes = {value.zfill(5) if re.fullmatch(r"[0-9]{1,5}", value) else "" for value in raw_codes}
+        if target not in codes:
+            continue
+        identifiers = {str(row[key]).strip() for key in ("i", "stockId", "STOCK_ID") if key in row}
+        if codes != {target} or len(identifiers) != 1:
+            raise AnnouncementEvidenceError("announcement_hkex_identity_invalid")
+        ids.update(identifiers)
+    if len(ids) != 1 or not re.fullmatch(r"[1-9][0-9]*", next(iter(ids))):
+        raise AnnouncementEvidenceError("announcement_issuer_not_found")
+    return ids.pop()
+
+
+def _hkex_issuer(target, root, referer):
+    import requests
+
+    try:
+        record_isolated_phase("hkex_prefix")
+        prefix = _exchange_json(root + "prefix.do", {
+            "callback": "callback", "lang": "ZH", "type": "A", "name": target, "market": "SEHK"
+        }, referer, callback=True)
+        return _hkex_stock_id(prefix, target)
+    except AnnouncementEvidenceError as exc:
+        if exc.error_class != "announcement_hkex_prefix_schema":
+            raise
+    except (requests.Timeout, requests.ConnectionError, json.JSONDecodeError):
+        pass
+    # The isolated caller's original deadline still bounds both lookups.
+    record_isolated_phase("hkex_active_list")
+    active = _exchange_json("https://www1.hkexnews.hk/ncms/script/eds/activestock_sehk_c.json", {}, referer)
+    return _hkex_stock_id(active, target)
+
+
 def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> dict:
     """Direct first-page fallback. Never infer HKEX's internal stock ID from a ticker."""
     start = (now - timedelta(days=max_age_days)).date()
@@ -523,26 +569,34 @@ def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> 
         target = code[2:]
         root = "https://www1.hkexnews.hk/search/"
         referer = root + "titlesearch.xhtml?lang=zh"
-        prefix = _exchange_json(root + "prefix.do", {
-            "callback": "callback", "lang": "ZH", "type": "A", "name": target, "market": "SEHK"
-        }, referer, callback=True)
-        ids = {str(item["i"]) for item in prefix["stockInfo"]
-               if str(item["c"]).strip() == target}
-        if len(ids) != 1 or not re.fullmatch(r"[1-9][0-9]*", next(iter(ids))):
-            raise AnnouncementEvidenceError("announcement_issuer_not_found")
+        stock_id = _hkex_issuer(target, root, referer)
+        record_isolated_phase("hkex_title_search")
         url = root + "titleSearchServlet.do"
         page = _exchange_json(url, {
             "sortDir": "0", "sortByOptions": "DateTime", "category": "0", "market": "SEHK",
-            "stockId": ids.pop(), "documentType": "-1", "from": start.strftime("%Y%m%d"),
+            "stockId": stock_id, "documentType": "-1", "from": start.strftime("%Y%m%d"),
             "to": end.strftime("%Y%m%d"), "title": "", "searchType": "1", "lang": "ZH", "rowRange": "30",
         }, referer)
+        if not isinstance(page, dict) or "result" not in page:
+            record_isolated_phase("hkex_missing_result")
+            raise AnnouncementEvidenceError("announcement_hkex_index_schema")
+        if "recordCnt" not in page:
+            record_isolated_phase("hkex_missing_count")
+            raise AnnouncementEvidenceError("announcement_hkex_index_schema")
         entries = json.loads(page["result"]) if isinstance(page["result"], str) else page["result"]
         total = page["recordCnt"]
+        if not isinstance(entries, list):
+            raise AnnouncementEvidenceError("announcement_hkex_index_schema")
         for item in entries:
-            path = item.get("FILE_LINK", "")
+            if not isinstance(item, dict) or not isinstance(item.get("FILE_LINK"), str):
+                continue
+            path = item["FILE_LINK"]
             if not _HK_DOCUMENT.fullmatch(path) or str(item.get("STOCK_CODE", "")).strip() != target:
                 continue
-            stamp = datetime.strptime(item["DATE_TIME"].strip(), "%d/%m/%Y %H:%M")
+            try:
+                stamp = datetime.strptime(str(item.get("DATE_TIME", "")).strip(), "%d/%m/%Y %H:%M")
+            except ValueError:
+                continue
             if (start <= stamp.date() <= end and stamp <= now.replace(tzinfo=None)
                     and f"/{stamp:%Y/%m%d}/" in path and item.get("TITLE")):
                 rows.append({"代码": target, "公告标题": item["TITLE"], "公告时间": stamp.isoformat(),
