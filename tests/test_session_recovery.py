@@ -20,11 +20,37 @@ from tests.test_review_buyback_prices import check
 def test_no_site_packages_monitor():
     subprocess.run([sys.executable, "-S", "-c", """
 from datetime import datetime, timedelta, timezone
-from scripts.intraday_session import _check_overnight_membership as check
+import json, tempfile
+from pathlib import Path
+from scripts.intraday_session import _check_overnight_membership as check, run_session, RealtimeQuote
 now = datetime.now(timezone.utc)
 a, hk = {"code": "300308"}, {"code": "HK00939"}
 assert check([a, hk], now, now) == [a, hk]
 assert check([a, hk], now - timedelta(days=1), now) == [a]
+
+class Fetcher:
+    min_interval_seconds = 0
+
+    def fetch(self, symbols, *, now):
+        assert "300308" in symbols and "HK00981" in symbols and "HK00939" not in symbols
+        return {s: RealtimeQuote(symbol=s, name=s, price=50, change_pct=0.2, provider_timestamp=now.isoformat(),
+                                 fetched_at=now.isoformat(), stale_seconds=0, is_stale=False, source="fake")
+                for s in symbols}
+
+with tempfile.TemporaryDirectory() as folder:
+    d = Path(folder)
+    now = datetime(2026, 12, 30, 9, 31, tzinfo=timezone(timedelta(hours=8)))
+    hk.update(scope="watchlist", review_complete=True, action="conditional_buy",
+              eligible_for_intraday_review=True, research_status="actionable")
+    (d/"latest").write_text(json.dumps(dict(generated_at=(now-timedelta(hours=14)).isoformat(), review_complete=True,
+        human_confirmation_required=True, safe_to_push=True, auto_order_enabled=False, simulation_only=True,
+        candidates=[hk])))
+    res = run_session(stocks="300308,HK00981", end_at=now+timedelta(minutes=4), database_path=d/"db",
+                      state_path=d/"state", report_path=d/"report", candidate_plans_path=d/"latest",
+                      fetcher=Fetcher(), phase_resolver=lambda *a: "intraday", clock=lambda: now,
+                      notification_sender=lambda **kw: True, max_cycles=1)
+    assert res.quote_cycles == 1 and res.report_path.exists()
+    assert json.loads(res.state_path.read_text())["updated_at"] == now.isoformat()
 """], cwd=Path(__file__).resolve().parents[1], check=True)
 
 
@@ -79,6 +105,9 @@ def test_abnormal_window_does_not_replace_single_day_return():
 def test_hkex_active_issuer_list(monkeypatch, prefix):
     import requests
 
+    phases = []
+    monkeypatch.setattr(evidence, "record_isolated_phase", phases.append)
+
     def exchange(url, params, *args, **kwargs):
         if url.endswith("prefix.do"):
             if isinstance(prefix, Exception):
@@ -91,6 +120,9 @@ def test_hkex_active_issuer_list(monkeypatch, prefix):
     monkeypatch.setattr(evidence, "_exchange_json", exchange)
     index = evidence.exchange_announcement_index("HK00939", datetime(2026, 12, 30, 20), 3)
     assert index["query"]["total_announcements"] == 0
+    assert phases[0] == "hkex_prefix" and phases[-2:] == ["hkex_active_list", "hkex_title_search"]
+    from src.services.research_execution import _OFFICIAL_PHASES
+    assert set(phases) <= _OFFICIAL_PHASES
     for rows in [[{"c": "00939", "i": 1}, {"c": "00939", "i": 2}], [{"c": "00938", "i": 42}],
                  [{"c": "00939", "stockCode": "00938", "i": 42}], [{"c": "00939"}]]:
         with pytest.raises(evidence.AnnouncementEvidenceError):

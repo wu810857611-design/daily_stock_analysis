@@ -517,13 +517,18 @@ def _exchange_json(url, params, referer, *, callback=False):
 def _hkex_stock_id(payload, target):
     rows = payload.get("stockInfo") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
+        record_isolated_phase("hkex_missing_stock_info")
+        raise AnnouncementEvidenceError("announcement_hkex_prefix_schema")
+    if rows and not any(isinstance(row, dict) and any(k in row for k in ("c", "stockCode", "STOCK_CODE"))
+                        for row in rows):
+        record_isolated_phase("hkex_missing_stock_code")
         raise AnnouncementEvidenceError("announcement_hkex_prefix_schema")
     ids = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
-        codes = {str(row[key]).strip().zfill(5) for key in ("c", "stockCode", "STOCK_CODE")
-                 if key in row and re.fullmatch(r"[0-9]{1,5}", str(row[key]).strip())}
+        raw_codes = [str(row[key]).strip() for key in ("c", "stockCode", "STOCK_CODE") if key in row]
+        codes = {value.zfill(5) if re.fullmatch(r"[0-9]{1,5}", value) else "" for value in raw_codes}
         if target not in codes:
             continue
         identifiers = {str(row[key]).strip() for key in ("i", "stockId", "STOCK_ID") if key in row}
@@ -539,6 +544,7 @@ def _hkex_issuer(target, root, referer):
     import requests
 
     try:
+        record_isolated_phase("hkex_prefix")
         prefix = _exchange_json(root + "prefix.do", {
             "callback": "callback", "lang": "ZH", "type": "A", "name": target, "market": "SEHK"
         }, referer, callback=True)
@@ -564,13 +570,18 @@ def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> 
         root = "https://www1.hkexnews.hk/search/"
         referer = root + "titlesearch.xhtml?lang=zh"
         stock_id = _hkex_issuer(target, root, referer)
+        record_isolated_phase("hkex_title_search")
         url = root + "titleSearchServlet.do"
         page = _exchange_json(url, {
             "sortDir": "0", "sortByOptions": "DateTime", "category": "0", "market": "SEHK",
             "stockId": stock_id, "documentType": "-1", "from": start.strftime("%Y%m%d"),
             "to": end.strftime("%Y%m%d"), "title": "", "searchType": "1", "lang": "ZH", "rowRange": "30",
         }, referer)
-        if not isinstance(page, dict) or "result" not in page or "recordCnt" not in page:
+        if not isinstance(page, dict) or "result" not in page:
+            record_isolated_phase("hkex_missing_result")
+            raise AnnouncementEvidenceError("announcement_hkex_index_schema")
+        if "recordCnt" not in page:
+            record_isolated_phase("hkex_missing_count")
             raise AnnouncementEvidenceError("announcement_hkex_index_schema")
         entries = json.loads(page["result"]) if isinstance(page["result"], str) else page["result"]
         total = page["recordCnt"]

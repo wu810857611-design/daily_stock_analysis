@@ -53,6 +53,8 @@ _HTTP_PHASES = {
     for state in ("started", "complete", "failed")
 }
 _OFFICIAL_PHASES = {
+    "hkex_prefix", "hkex_active_list", "hkex_title_search",
+    "hkex_missing_stock_info", "hkex_missing_stock_code", "hkex_missing_result", "hkex_missing_count",
     "official_request_started", "official_headers_received",
     "official_body_read_started", "official_body_read_completed",
     "official_declared_size_rejected", "official_streamed_size_rejected",
