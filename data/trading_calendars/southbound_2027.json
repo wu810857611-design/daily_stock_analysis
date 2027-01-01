@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "market": "HK_CONNECT_SOUTHBOUND",
+  "year": 2027,
+  "coverage_start": "2027-01-01",
+  "coverage_end": "2027-12-31",
+  "timezone": "Asia/Shanghai",
+  "policy": "open only when both mainland and HK exchange sessions are open and this official Southbound schedule does not close the service",
+  "full_day_closed_ranges": [
+    {
+      "start": "2027-01-01",
+      "end": "2027-01-03",
+      "reason": "New Year"
+    },
+    {
+      "start": "2027-02-05",
+      "end": "2027-02-13",
+      "reason": "Spring Festival"
+    },
+    {
+      "start": "2027-03-26",
+      "end": "2027-03-29",
+      "reason": "Good Friday / Easter"
+    },
+    {
+      "start": "2027-04-03",
+      "end": "2027-04-05",
+      "reason": "Qingming"
+    },
+    {
+      "start": "2027-05-01",
+      "end": "2027-05-05",
+      "reason": "Labour Day"
+    },
+    {
+      "start": "2027-05-13",
+      "end": "2027-05-13",
+      "reason": "Buddha's Birthday"
+    },
+    {
+      "start": "2027-06-09",
+      "end": "2027-06-09",
+      "reason": "Dragon Boat Festival"
+    },
+    {
+      "start": "2027-07-01",
+      "end": "2027-07-01",
+      "reason": "HKSAR Establishment Day"
+    },
+    {
+      "start": "2027-09-15",
+      "end": "2027-09-16",
+      "reason": "Mid-Autumn Festival"
+    },
+    {
+      "start": "2027-10-01",
+      "end": "2027-10-08",
+      "reason": "National Day / Chung Yeung Festival"
+    },
+    {
+      "start": "2027-12-25",
+      "end": "2027-12-27",
+      "reason": "Christmas"
+    }
+  ],
+  "afternoon_closed_dates": [
+    {
+      "date": "2027-12-24",
+      "reason": "Christmas Eve"
+    },
+    {
+      "date": "2027-12-31",
+      "reason": "New Year's Eve"
+    }
+  ],
+  "sources": [
+    {
+      "authority": "Shanghai Stock Exchange / China Investment Information Services",
+      "published": "2026-12-23",
+      "title": "关于2027年沪港通下港股通交易日安排的通知",
+      "url": "https://www.sse.com.cn/services/hkexsc/disclo/announ/c/c_20261223_10841967.shtml"
+    },
+    {
+      "authority": "Hong Kong Exchanges and Clearing",
+      "title": "Trading Calendar of Stock Connect (Jan 2027 - Dec 2027)",
+      "url": "https://www.hkex.com.hk/-/media/HKEX-Market/Mutual-Market/Stock-Connect/Reference-Materials/Trading-Hour%2C-Trading-and-Settlement-Calendar/2027-Calendar_pdf_e.pdf"
+    }
+  ]
+}

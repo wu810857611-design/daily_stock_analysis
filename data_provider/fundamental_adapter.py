@@ -348,6 +348,9 @@ class AkshareFundamentalAdapter:
         self.call_runner = call_runner
         self._holdings_lock = threading.Lock()
         self._holdings_cache = {}
+        self._report_locks = {name: threading.Lock() for name in
+                              ("stock_report_fund_hold", "stock_yjyg_em", "stock_yjkb_em")}
+        self._report_cache = {}
 
     def _quarter_holdings(self, quarter: str):
         # One 10,000-row market report per quarter, not per symbol. The caller
@@ -367,6 +370,50 @@ class AkshareFundamentalAdapter:
             return frame, source, errors
         finally:
             self._holdings_lock.release()
+
+    def _market_report_row(self, source, period, stock_code, result, *, cached_only=False):
+        """Read a dated market-wide table once. Never pick the first issuer by default."""
+        target = _holding_code(stock_code)
+        if not target or period is None:
+            return None
+        stamp = period.strftime("%Y%m%d")
+        params = {"date": stamp}
+        if source == "stock_report_fund_hold":
+            params["symbol"] = "基金持仓"
+        lock = self._report_locks[source]
+        if self.call_runner:
+            if cached_only:
+                return None
+            frame, _, errors = self._call_df_candidates([(source, params)])
+            result["errors"].extend(errors)
+        else:
+            if not lock.acquire(timeout=0 if cached_only else 0.25):
+                result["errors"].append(f"{source}:report_pending")
+                return None
+            try:
+                cached = self._report_cache.get(source)
+                if cached and cached[0] == stamp and time.monotonic() < cached[1]:
+                    frame = cached[2]
+                elif cached_only:
+                    return None
+                else:
+                    frame, _, errors = self._call_df_candidates([(source, params)])
+                    result["errors"].extend(errors)
+                    if frame is not None and "股票代码" in frame and not errors:
+                        self._report_cache[source] = (stamp, time.monotonic() + 900, frame)
+            finally:
+                lock.release()
+        if frame is None or "股票代码" not in frame:
+            return None
+        rows = frame.loc[frame["股票代码"].map(_holding_code) == target]
+        if len(rows) != 1:
+            return None
+        row = rows.iloc[0]
+        for key in ("报告期", "报告日期", "截止日期"):
+            if key in row and _normalize_report_date(str(row[key])) != period.date().isoformat():
+                result["errors"].append(f"{source}:period_mismatch")
+                return None
+        return row
 
     def _call_df_candidates(
         self,
@@ -515,43 +562,32 @@ class AkshareFundamentalAdapter:
             result["status"] = "partial" if result["growth"] or result["earnings"] else "not_supported"
             return result
 
-        self._add_earnings_extras(stock_code, result)
         report = result["earnings"].get("financial_report", {})
+        self._add_earnings_extras(stock_code, result, report.get("report_date"))
         self._add_institution(stock_code, report.get("report_date"), result)
         has_content = bool(result["growth"] or result["earnings"] or result["institution"])
         result["status"] = "partial" if has_content else "not_supported"
         return result
 
-    def _add_earnings_extras(self, stock_code: str, result: dict) -> None:
-        # Earnings forecast
-        forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
-            ("stock_yjyg_em", {"symbol": stock_code}),
-            ("stock_yjyg_em", {}),
-            ("stock_yjbb_em", {"symbol": stock_code}),
-            ("stock_yjbb_em", {}),
-        ])
-        result["errors"].extend(forecast_errors)
-        if forecast_df is not None:
-            row = _extract_latest_row(forecast_df, stock_code)
-            if row is not None:
-                result["earnings"]["forecast_summary"] = _safe_str(
-                    _pick_by_keywords(row, ["预告", "业绩变动", "内容", "摘要", "公告"])
-                )[:200]
-                result["source_chain"].append(f"earnings_forecast:{forecast_source}")
-
-        # Earnings quick report
-        quick_df, quick_source, quick_errors = self._call_df_candidates([
-            ("stock_yjkb_em", {"symbol": stock_code}),
-            ("stock_yjkb_em", {}),
-        ])
-        result["errors"].extend(quick_errors)
-        if quick_df is not None:
-            row = _extract_latest_row(quick_df, stock_code)
-            if row is not None:
-                result["earnings"]["quick_report_summary"] = _safe_str(
-                    _pick_by_keywords(row, ["快报", "摘要", "公告", "说明"])
-                )[:200]
-                result["source_chain"].append(f"earnings_quick:{quick_source}")
+    def _add_earnings_extras(self, stock_code: str, result: dict, report_date: Optional[str]) -> None:
+        # Both APIs take a report date, never a symbol. Their defaults can be years old.
+        period = _safe_datetime(report_date)
+        for source, label, keywords in (
+            ("stock_yjyg_em", "forecast", ["业绩变动", "预告", "内容", "摘要"]),
+            ("stock_yjkb_em", "quick_report", ["快报", "摘要", "说明"]),
+        ):
+            row = self._market_report_row(source, period, stock_code, result)
+            if row is None:
+                continue
+            summary = _safe_str(_pick_by_keywords(row, keywords))
+            if not summary and label == "quick_report":
+                eps = _safe_float(row.get("每股收益"))
+                if eps is not None:
+                    summary = f"每股收益 {eps} 元"
+            if summary:
+                result["earnings"][label + "_summary"] = summary[:200]
+                tag = "quick" if label == "quick_report" else label
+                result["source_chain"].append(f"earnings_{tag}:{source}:{period.date()}")
 
         # Dividend details (cash dividend, pre-tax)
         dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
@@ -567,7 +603,7 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"dividend:{dividend_source}")
 
     def _add_institution(self, stock_code: str, report_date: Optional[str], result: dict,
-                         *, cached_only: bool = False) -> None:
+                         *, cached_only: bool = False, allow_funds: bool = False) -> None:
         # AkShare's no-argument endpoints default to an unrelated period or
         # security. Ratings and household counts are not holding changes.
         period = _safe_datetime(report_date)
@@ -575,20 +611,34 @@ class AkshareFundamentalAdapter:
             result["errors"].append("institution:missing_report_period")
             return
         quarter = f"{period.year}{period.month // 3}"
+        target = _holding_code(stock_code)
+        if not target:
+            result["errors"].append("institution:unverified_issuer")
+            return
         if cached_only:
             cached = self._holdings_cache.get(quarter)
-            if not cached or time.monotonic() >= cached[0]:
-                return
-            _, frame, source = cached
+            frame, source = cached[1:] if cached and time.monotonic() < cached[0] else (None, None)
         else:
             frame, source, errors = self._quarter_holdings(quarter)
             result["errors"].extend(errors)
-        if frame is None or "证券代码" not in frame.columns:
-            return
-        target = _holding_code(stock_code)
-        rows = frame.loc[frame["证券代码"].map(_holding_code) == target]
-        if not target or len(rows) != 1:
-            result["errors"].append("institution:unverified_issuer")
+            if "institution:report_pending" in errors:
+                return
+        rows = None
+        if frame is not None and "证券代码" in frame:
+            rows = frame.loc[frame["证券代码"].map(_holding_code) == target]
+            if len(rows) != 1:
+                result["errors"].append("institution:unverified_issuer")
+            if len(rows) > 1:
+                return
+        if rows is None or rows.empty:
+            if allow_funds and not self.call_runner:
+                fund = self._market_report_row("stock_report_fund_hold", period, stock_code, result,
+                                               cached_only=cached_only)
+                count = _safe_float(fund.get("持有基金家数")) if fund is not None else None
+                if count is not None and count > 0 and float(count).is_integer():
+                    result["institution"].update(scope="fund_only", fund_count=int(count),
+                                                 report_date=period.date().isoformat())
+                    result["source_chain"].append(f"institution:stock_report_fund_hold:{period.date()}")
             return
         row = rows.iloc[0]
         for field, column in (("institution_holding_change", "持股比例增幅"),
@@ -604,7 +654,7 @@ class AkshareFundamentalAdapter:
     def cached_institution(self, stock_code: str, report_date: str) -> dict:
         """Recheck a late quarterly report without a lock wait or a second download."""
         result = {"institution": {}, "source_chain": [], "errors": []}
-        self._add_institution(stock_code, report_date, result, cached_only=True)
+        self._add_institution(stock_code, report_date, result, cached_only=True, allow_funds=True)
         return result
 
     def get_supplement(self, stock_code: str, section: str, report_date: Optional[str]) -> dict:
@@ -612,9 +662,9 @@ class AkshareFundamentalAdapter:
         # but cannot mutate a published or cached financial report.
         result = {"earnings": {}, "institution": {}, "source_chain": [], "errors": []}
         if section == "institution":
-            self._add_institution(stock_code, report_date, result)
+            self._add_institution(stock_code, report_date, result, allow_funds=True)
         elif section == "earnings":
-            self._add_earnings_extras(stock_code, result)
+            self._add_earnings_extras(stock_code, result, report_date)
         else:
             raise ValueError("unsupported fundamental supplement")
         return result

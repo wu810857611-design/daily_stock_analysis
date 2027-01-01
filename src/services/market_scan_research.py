@@ -15,11 +15,11 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
-from src.services.scan_news_fallbacks import admit_news, issuer_news_sources
+from src.services.scan_news_fallbacks import admit_news, issuer_news_sources, listing_news
 from src.services.research_execution import ResearchCallError, run_isolated
 from src.services.research_evidence import (
     announcement_document_url, announcement_excerpt, cninfo_issuer, cninfo_announcement_index, cninfo_issuers, recent_valuation,
-    SZSE_ANNOUNCEMENT_HOST, exchange_announcement_index, hk_period_evidence, szse_announcement_index, szse_stock_code,
+    SZSE_ANNOUNCEMENT_HOST, exchange_announcement_index, hkex_active_directory, hk_period_evidence, szse_announcement_index, szse_stock_code,
 )
 
 
@@ -449,8 +449,22 @@ class ScanResearchCollector:
                         source = "hkex" if offshore else "sse"
                         announcement_key = f"{source}:announcements:{code}:{now.date()}"
                         budget.deadline = max(budget.deadline, document_deadline)
+                        exchange_args = {}
+                        if offshore:
+                            # Share the issuer lookup, leave time for the title and PDF.
+                            directory_budget = ResearchBudget(
+                                max(0, budget.deadline - time.monotonic()) / 3, code, "announcements", events,
+                                retry_max=1, request_timeout=budget.request_timeout,
+                            )
+                            try:
+                                directory = cached_call(directory_budget, hkex_active_directory,
+                                                        f"hkex:active:{now.date()}", reserve_for_fallback=False)
+                            except ResearchCallError as directory_error:
+                                errors.append(f"hkex_directory:{directory_error.error_class}")
+                                directory = {}
+                            exchange_args["hk_directory"] = {target: directory[target]} if target in directory else {}
                         index = cached_call(budget, lambda: exchange_announcement_index(
-                            code, now, config.news_max_age_days), announcement_key)
+                            code, now, config.news_max_age_days, **exchange_args), announcement_key)
                     else:
                         raise
             hosts = {"szse": {SZSE_ANNOUNCEMENT_HOST}, "sse": {"www.sse.com.cn"},
@@ -639,7 +653,14 @@ class ScanResearchCollector:
                 code, str(candidate.get("name") or code), max_results=3,
                 request_runner=lambda callback, provider: search_budget.call(callback, provider),
             )
-            admitted = response.results[:3] if response.success else []
+            first_date = now.date() - timedelta(days=max(config.news_max_age_days, 1) - 1)
+            admitted = []
+            for item in response.results[:3] if response.success else []:
+                clean, issue = listing_news(item, code, str(candidate.get("name") or ""), first_date, now.date())
+                if clean:
+                    admitted.append(clean)
+                elif issue:
+                    errors.append(f"news:{issue}")
             items = [{"title": item.title, "snippet": item.snippet[:500], "url": item.url,
                       "source": item.source, "published_date": item.published_date}
                      for item in admitted]

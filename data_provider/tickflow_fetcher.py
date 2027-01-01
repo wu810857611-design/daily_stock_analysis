@@ -529,7 +529,8 @@ class TickFlowFetcher(BaseFetcher):
     def _first_trading_date_on_or_after(start_date: datetime) -> datetime:
         if xcals is not None:
             try:
-                cal = xcals.get_calendar("XSHG")
+                from src.core.exchange_schedule import calendar_for_day
+                cal = calendar_for_day(xcals.get_calendar("XSHG"), start_date.date())
                 session = cal.date_to_session(start_date.date(), direction="next")
                 return datetime.combine(session.date(), datetime.min.time())
             except Exception:

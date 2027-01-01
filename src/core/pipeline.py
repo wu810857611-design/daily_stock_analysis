@@ -525,6 +525,8 @@ class StockAnalysisPipeline:
             try:
                 fundamental_context = self.fetcher_manager.get_fundamental_context(
                     code,
+                    analysis_quote=realtime_quote,
+                    close_date=close_date,
                     budget_seconds=getattr(
                         self.config,
                         'fundamental_stage_timeout_seconds',

@@ -19,7 +19,8 @@ import random
 import time
 from threading import BoundedSemaphore, RLock, Thread
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Callable, Optional, List, Tuple, Dict, Any
 
 import pandas as pd
@@ -2827,6 +2828,7 @@ class DataFetcherManager:
         stock_code: str,
         market: str,
         budget_seconds: Optional[float] = None,
+        close_date: Optional[date] = None,
     ) -> Dict[str, Any]:
         """HK/US fundamental aggregation via yfinance.
 
@@ -2850,6 +2852,9 @@ class DataFetcherManager:
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
         cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        hk_close = market == "hk" and close_date is not None
+        if hk_close:
+            cache_key += f"|close={close_date.isoformat()}"
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -2881,7 +2886,7 @@ class DataFetcherManager:
 
         # Valuation: reuse realtime quote payload — yfinance returns pe/pb in the
         # same shape as AkShare, so the existing block formatter still works.
-        valuation_timeout = min(fetch_timeout, stage_timeout) if stage_timeout > 0 else 0
+        valuation_timeout = min(fetch_timeout, stage_timeout / 4 if hk_close else stage_timeout)
         if valuation_timeout > 0:
             quote_payload, valuation_err, valuation_ms = self._run_with_retry(
                 lambda: self.get_realtime_quote(stock_code),
@@ -2915,7 +2920,8 @@ class DataFetcherManager:
         )
 
         # Fundamental bundle via yfinance.
-        bundle_timeout = min(fetch_timeout, max(stage_timeout - (time.time() - start_ts), 0.0))
+        remaining = max(stage_timeout - (time.time() - start_ts), 0.0)
+        bundle_timeout = min(fetch_timeout, remaining / 2 if hk_close else remaining)
         if bundle_timeout <= 0:
             bundle_payload, bundle_err, bundle_ms = {}, "fundamental stage timeout", 0
         else:
@@ -2940,6 +2946,24 @@ class DataFetcherManager:
         growth_payload = bundle_payload.get("growth", {}) if isinstance(bundle_payload.get("growth"), dict) else {}
         earnings_payload = bundle_payload.get("earnings", {}) if isinstance(bundle_payload.get("earnings"), dict) else {}
         belong_boards = bundle_payload.get("belong_boards") if isinstance(bundle_payload.get("belong_boards"), list) else []
+
+        report = earnings_payload.get("financial_report")
+        if hk_close and not (isinstance(report, dict) and report.get("report_date")):
+            # Keep a verified interim/annual statement together. Never
+            # fill its missing fields from another period or an undated TTM.
+            from src.services.research_evidence import hk_period_evidence
+            remaining = min(fetch_timeout, stage_timeout - (time.time() - start_ts))
+            if remaining > 0:
+                anchor = datetime.combine(close_date, datetime.min.time(), ZoneInfo("Asia/Shanghai"))
+                dated, error, elapsed = self._run_with_timeout(
+                    lambda: hk_period_evidence(stock_code, anchor), remaining, "hk_period_evidence",
+                )
+                if error:
+                    adapter_errors.append(error)
+                if isinstance(dated, dict) and dated.get("earnings") and dated.get("growth"):
+                    growth_payload, earnings_payload = dated["growth"], dated["earnings"]
+                    bundle_chain.extend(self._normalize_source_chain(
+                        dated["source_chain"], "hk_period_evidence", "ok", elapsed))
 
         growth_status = self._infer_block_status(growth_payload, str(bundle_payload.get("status", "not_supported")))
         earnings_status = self._infer_block_status(earnings_payload, str(bundle_payload.get("status", "not_supported")))
@@ -3115,7 +3139,10 @@ class DataFetcherManager:
     def get_fundamental_context(
         self,
         stock_code: str,
-        budget_seconds: Optional[float] = None
+        budget_seconds: Optional[float] = None,
+        *,
+        analysis_quote: Optional[Any] = None,
+        close_date: Optional[date] = None,
     ) -> Dict[str, Any]:
         """
         Aggregate fundamental blocks with fail-open semantics.
@@ -3137,6 +3164,7 @@ class DataFetcherManager:
                 stock_code,
                 market=market,
                 budget_seconds=budget_seconds,
+                close_date=close_date,
             )
 
         stage_timeout = float(
@@ -3149,6 +3177,8 @@ class DataFetcherManager:
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
         cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        if close_date is not None:
+            cache_key += f"|close={close_date.isoformat()}"
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -3181,7 +3211,29 @@ class DataFetcherManager:
 
         # Never let the duplicate quote request consume the filing budget.
         valuation_timeout = min(fetch_timeout, remaining_seconds if is_etf else remaining_seconds / 4)
-        if valuation_timeout > 0:
+        # Research only. Reuse the current analysis run's verified valuation.
+        # This path cannot authorize a trade or an alert.
+        def matches_analysis(quote):
+            if (not quote or getattr(quote, "market", None) not in (None, market)
+                    or normalize_stock_code(getattr(quote, "code", "") or "") != stock_code):
+                return False
+            if close_date is None:
+                return getattr(quote, "is_stale", None) is False
+            stamp = self._parse_realtime_timestamp(getattr(quote, "provider_timestamp", None))
+            received = self._parse_realtime_timestamp(getattr(quote, "fetched_at", None))
+            if not stamp or not received or stamp > received:
+                return False
+            local = stamp.astimezone(ZoneInfo("Asia/Shanghai"))
+            return local.date() == close_date and local.hour >= 15
+
+        reuse_quote = (
+            matches_analysis(analysis_quote)
+            and any(self._has_meaningful_payload(getattr(analysis_quote, field, None))
+                    for field in ("pe_ratio", "pb_ratio", "total_mv", "circ_mv"))
+        )
+        if reuse_quote:
+            quote_payload, valuation_err, valuation_ms = analysis_quote, None, 0
+        elif valuation_timeout > 0:
             quote_payload, valuation_err, valuation_ms = self._run_with_retry(
                 lambda: self.get_realtime_quote(stock_code),
                 valuation_timeout,
@@ -3191,6 +3243,8 @@ class DataFetcherManager:
         else:
             quote_payload, valuation_err, valuation_ms = None, "fundamental stage timeout", 0
 
+        if close_date is not None and quote_payload is not None and not matches_analysis(quote_payload):
+            quote_payload, valuation_err = None, "unverified_close_valuation"
         valuation_payload = {
             "pe_ratio": getattr(quote_payload, "pe_ratio", None) if quote_payload else None,
             "pb_ratio": getattr(quote_payload, "pb_ratio", None) if quote_payload else None,
@@ -3207,7 +3261,8 @@ class DataFetcherManager:
             valuation_status,
             valuation_payload,
             self._normalize_source_chain(
-                [{"provider": "realtime_quote", "result": valuation_status, "duration_ms": valuation_ms}],
+                [{"provider": "analysis_quote" if reuse_quote else "realtime_quote",
+                  "result": valuation_status, "duration_ms": valuation_ms}],
                 "realtime_quote",
                 valuation_status,
                 valuation_ms,
@@ -3293,7 +3348,8 @@ class DataFetcherManager:
             # A timed-out quarterly report may have finished during earnings.
             # Keep the initial error for audit, never start another provider request.
             if (not institution_payload and remaining_seconds > 0 and any(
-                    err in ("institution:report_pending", "fundamental_institution timeout")
+                    err in ("institution:report_pending", "stock_report_fund_hold:report_pending",
+                            "fundamental_institution timeout")
                     for err in supplement_errors["institution"])):
                 cached = getattr(self._fundamental_adapter, "cached_institution", None)
                 if callable(cached):
@@ -3352,6 +3408,8 @@ class DataFetcherManager:
         institution_status = self._infer_block_status(
             institution_payload, "failed" if institution_errors else "not_supported",
         )
+        if institution_payload.get("scope") == "fund_only":
+            institution_status = "partial"
 
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,

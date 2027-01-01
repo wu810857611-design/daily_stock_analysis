@@ -497,7 +497,7 @@ def announcement_excerpt(url: str, code: str, name: str, *, index_title: str = "
 
 
 _SSE_DOCUMENT = re.compile(r"/disclosure/listedinfo/announcement/(?:c/)?(?:new/)?(\d{4}-\d{2}-\d{2})/[\w.-]+\.pdf", re.I)
-_HK_DOCUMENT = re.compile(r"/listedco/listconews/sehk/\d{4}/\d{4}/\d+\.pdf", re.I)
+_HK_DOCUMENT = re.compile(r"/listedco/listconews/sehk/\d{4}/\d{4}/\d+(?:_[ce])?\.pdf", re.I)
 
 
 def _exchange_json(url, params, referer, *, callback=False):
@@ -540,7 +540,29 @@ def _hkex_stock_id(payload, target):
     return ids.pop()
 
 
-def _hkex_issuer(target, root, referer):
+def hkex_active_directory():
+    """Cache only official code and identifier aliases, retaining conflicts."""
+    record_isolated_phase("hkex_active_list")
+    data = _exchange_json("https://www1.hkexnews.hk/ncms/script/eds/activestock_sehk_c.json",
+                          {}, "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh")
+    rows = data.get("stockInfo") if isinstance(data, dict) else data
+    directory = {}
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            identity = {k: row[k] for k in ("c", "stockCode", "STOCK_CODE", "i", "stockId", "STOCK_ID")
+                        if k in row}
+            for key in ("c", "stockCode", "STOCK_CODE"):
+                value = str(identity.get(key, "")).strip()
+                if re.fullmatch(r"[0-9]{1,5}", value):
+                    directory.setdefault(value.zfill(5), []).append(identity)
+    if not directory:
+        raise AnnouncementEvidenceError("announcement_hkex_prefix_schema")
+    return directory
+
+
+def _hkex_issuer(target, root, referer, *, prefix_only=False):
     import requests
 
     try:
@@ -554,13 +576,12 @@ def _hkex_issuer(target, root, referer):
             raise
     except (requests.Timeout, requests.ConnectionError, json.JSONDecodeError):
         pass
-    # The isolated caller's original deadline still bounds both lookups.
-    record_isolated_phase("hkex_active_list")
-    active = _exchange_json("https://www1.hkexnews.hk/ncms/script/eds/activestock_sehk_c.json", {}, referer)
-    return _hkex_stock_id(active, target)
+    if prefix_only:
+        raise AnnouncementEvidenceError("announcement_hkex_prefix_unavailable")
+    return _hkex_stock_id(hkex_active_directory().get(target, []), target)
 
 
-def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> dict:
+def exchange_announcement_index(code: str, now: datetime, max_age_days: int, *, hk_directory=None) -> dict:
     """Direct first-page fallback. Never infer HKEX's internal stock ID from a ticker."""
     start = (now - timedelta(days=max_age_days)).date()
     end = now.date()
@@ -569,7 +590,12 @@ def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> 
         target = code[2:]
         root = "https://www1.hkexnews.hk/search/"
         referer = root + "titlesearch.xhtml?lang=zh"
-        stock_id = _hkex_issuer(target, root, referer)
+        if hk_directory is None:
+            stock_id = _hkex_issuer(target, root, referer)
+        elif target in hk_directory:
+            stock_id = _hkex_stock_id(hk_directory[target], target)
+        else:
+            stock_id = _hkex_issuer(target, root, referer, prefix_only=True)
         record_isolated_phase("hkex_title_search")
         url = root + "titleSearchServlet.do"
         page = _exchange_json(url, {
@@ -591,7 +617,9 @@ def exchange_announcement_index(code: str, now: datetime, max_age_days: int) -> 
             if not isinstance(item, dict) or not isinstance(item.get("FILE_LINK"), str):
                 continue
             path = item["FILE_LINK"]
-            if not _HK_DOCUMENT.fullmatch(path) or str(item.get("STOCK_CODE", "")).strip() != target:
+            ticker = str(item.get("STOCK_CODE", "")).strip()
+            if (not _HK_DOCUMENT.fullmatch(path) or not re.fullmatch(r"[0-9]{1,5}", ticker)
+                    or ticker.zfill(5) != target):
                 continue
             try:
                 stamp = datetime.strptime(str(item.get("DATE_TIME", "")).strip(), "%d/%m/%Y %H:%M")

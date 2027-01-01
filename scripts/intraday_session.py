@@ -2184,6 +2184,7 @@ def update_condition_state(
                 decision_result="awaiting_decision_gate",
                 payload={
                     "quote_time": quote.provider_timestamp,
+                    "quote_received_at": quote.fetched_at,
                     "signal_time": _iso(now),
                     "data_quality": "stale" if quote.is_stale else "fresh_l1",
                     "source": quote.source,
@@ -2259,6 +2260,7 @@ def update_condition_state(
                         decision_result="risk_cleared_no_push",
                         payload={
                             "quote_time": quote.provider_timestamp,
+                            "quote_received_at": quote.fetched_at,
                             "signal_time": _iso(now),
                             "data_quality": "fresh_l1",
                             "source": quote.source,
@@ -3114,6 +3116,7 @@ def enqueue_adaptive_plan_reviews(
             payload={
                 "signal_time": _iso(now),
                 "quote_time": quote.provider_timestamp,
+                "quote_received_at": quote.fetched_at,
                 # _candidate_plan_payload already required a fresh timestamped
                 # L1 quote and evaluated the research score independently.
                 "data_quality": "fresh_l1",
@@ -3640,6 +3643,7 @@ def enqueue_cash_available_candidate_rechecks(
             **dict(source_payload),
             "signal_time": _iso(now),
             "quote_time": quote.provider_timestamp,
+            "quote_received_at": quote.fetched_at,
             "source": quote.source,
         }
         _queue_event(
@@ -4050,6 +4054,7 @@ def process_actionable_decisions(
                 "next_trigger": next_trigger,
                 "data_quality": data_quality,
                 "quote_time": quote_time,
+                "quote_received_at": raw_payload.get("quote_received_at"),
                 "signal_id": signal_id,
                 "source_event_id": raw_event.get("event_id"),
                 "simulation_only": True,
@@ -4324,6 +4329,7 @@ def process_watch_account_decisions(
                 "next_trigger": next_trigger,
                 "data_quality": data_quality,
                 "quote_time": raw_payload.get("quote_time"),
+                "quote_received_at": raw_payload.get("quote_received_at"),
                 "source_event_id": event.get("event_id"),
                 "simulation_only": True,
                 "human_review_required": True,
@@ -4554,6 +4560,7 @@ def flush_outbox(
     event_predicate: Optional[Callable[[Mapping[str, Any]], bool]] = None,
     position_quantities: Optional[Mapping[str, Mapping[str, float]]] = None,
 ) -> int:
+    flush_start = time.monotonic()
     _suppress_legacy_raw_outbox(state, now=now)
     # Defensive restart guard: an event retained by a prior failed delivery
     # must not be sent after a newer fresh quote has cleared its condition.
@@ -4569,15 +4576,21 @@ def flush_outbox(
         next_attempt = _parse_iso(event.get("next_attempt_at"))
         if next_attempt is None or next_attempt <= now:
             due.append(event)
-    if not due:
+    # Rendering can take a quote across its expiry boundary. Rebuild only
+    # when at least one event expired, so the loop is bounded by batch size.
+    while due:
+        content = render_outbox(due, now, position_quantities=position_quantities)
+        dispatch = now + timedelta(seconds=time.monotonic() - flush_start)
+        expired = {event["event_id"] for event in due if _expired_hk_decision(event, dispatch)}
+        if not expired:
+            break
+        _cancel_outbox_events(state, now=dispatch, predicate=lambda e: e.get("event_id") in expired,
+                              reason="hk_decision_or_quote_expired")
+        due = [event for event in due if event["event_id"] not in expired]
+    else:
         _refresh_pushplus_session(state)
         return 0
 
-    content = render_outbox(
-        due,
-        now,
-        position_quantities=position_quantities,
-    )
     account_prefixes = {
         str((event.get("payload") or {}).get("account_prefix") or "")
         for event in due
@@ -4608,6 +4621,19 @@ def flush_outbox(
         print(f"PushPlus 推送异常，保留 outbox 重试: {exc}", file=sys.stderr)
         sent = False
         failure_reason = f"sender_exception:{type(exc).__name__}"
+
+    # After a JSON restore the queue and the ledger no longer share objects.
+    returned = now + timedelta(seconds=time.monotonic() - flush_start)
+    ledger = {item.get("event_id"): item for item in state.get("event_ledger", [])}
+    for event in due:
+        audit = {"started_at": dispatch.isoformat(), "returned_at": returned.isoformat(),
+                 "sender_accepted": sent, "attempt": int(event.get("attempts") or 0) + 1}
+        stamp = _parse_iso((event.get("payload") or {}).get("quote_time"))
+        if stamp:
+            audit["quote_age_seconds"] = (dispatch - stamp).total_seconds()
+        event["last_dispatch"] = audit
+        if event["event_id"] in ledger:
+            ledger[event["event_id"]]["last_dispatch"] = audit
 
     if not sent:
         session = state.setdefault("provider", {}).get("pushplus_session")
@@ -5233,6 +5259,10 @@ def run_cycle(
         levels=levels,
         contexts_by_symbol=context_index,
     )
+    recorded = now + timedelta(seconds=time.monotonic() - cycle_start)
+    for event in state["event_ledger"][ledger_start:]:
+        if (event.get("payload") or {}).get("kind") == "trade_decision":
+            event["decision_recorded_at"] = recorded.isoformat()
     provider["last_coverage"] = coverage
     provider["last_checked_at"] = _iso(now)
     state["updated_at"] = _iso(now)
