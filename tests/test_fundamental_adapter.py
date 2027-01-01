@@ -184,3 +184,51 @@ def test_institution_requires_unambiguous_same_issuer_and_period():
     with patch.object(adapter, "_call_df_candidates") as lookup:
         assert not adapter.get_supplement("300308", "institution", None)["institution"]
         lookup.assert_not_called()
+
+
+def test_quarter_missing_issuer_can_only_recover_verified_fund_subset(monkeypatch):
+    calls = []
+    adapter = AkshareFundamentalAdapter()
+
+    def lookup(options):
+        (source, kwargs), = options
+        calls.append((source, kwargs))
+        if source == "stock_institute_hold":
+            return pd.DataFrame([{"证券代码": "600519", "机构数": 50}]), source, []
+        assert source == "stock_report_fund_hold"
+        assert kwargs == {"symbol": "基金持仓", "date": "20260930"}
+        return pd.DataFrame([
+            {"股票代码": 26, "持有基金家数": 3, "报告期": "2026-09-30"},
+            {"股票代码": 27, "持有基金家数": 5, "报告期": "2026-06-30"},
+            {"股票代码": 28, "持有基金家数": 7, "报告期": "2026-09-30"},
+            {"股票代码": 28, "持有基金家数": 8, "报告期": "2026-09-30"},
+        ]), source, []
+
+    monkeypatch.setattr(adapter, "_call_df_candidates", lookup)
+    partial = adapter.get_supplement("000026", "institution", "2026-09-30")
+    assert partial["institution"] == {"scope": "fund_only", "report_date": "2026-09-30", "fund_count": 3}
+    assert "institution:unverified_issuer" in partial["errors"]
+    assert adapter.cached_institution("000026", "2026-09-30")["institution"] == partial["institution"]
+    assert not adapter.cached_institution("000026", "2026-06-30")["institution"]
+    for symbol in ("000027", "000028", "000029"):
+        assert not adapter.get_supplement(symbol, "institution", "2026-09-30")["institution"]
+    assert len(calls) == 2
+
+
+def test_earnings_tables_are_period_scoped_and_never_use_another_issuer(monkeypatch):
+    adapter = AkshareFundamentalAdapter()
+    calls = []
+
+    def lookup(options):
+        source, kwargs = options[0]
+        if source == "stock_fhps_detail_em":
+            return None, None, []
+        assert kwargs == {"date": "20260930"}
+        calls.append(source)
+        return pd.DataFrame([{"股票代码": "300308", "业绩变动": "预增", "每股收益": 1.5}]), source, []
+
+    monkeypatch.setattr(adapter, "_call_df_candidates", lookup)
+    assert not adapter.get_supplement("300502", "earnings", "2026-09-30")["earnings"]
+    assert adapter.get_supplement("300308", "earnings", "2026-09-30")["earnings"] == {
+        "forecast_summary": "预增", "quick_report_summary": "每股收益 1.5 元"}
+    assert calls == ["stock_yjyg_em", "stock_yjkb_em"]

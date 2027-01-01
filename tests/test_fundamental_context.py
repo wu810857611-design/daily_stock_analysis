@@ -648,3 +648,81 @@ def test_close_preserves_dated_report_on_slow_quote_and_earnings(monkeypatch):
     assert ctx["institution"]["data"]["institution_count_change"] == 2
     assert ctx["institution"]["data"]["institution_holding_change"] == 0.5
     assert "fundamental_earnings timeout" not in ctx["institution"]["errors"]
+
+
+def test_reuse_only_verified_analysis_valuation_and_flag_fund_subset(monkeypatch):
+    from datetime import date
+    manager = DataFetcherManager(fetchers=[])
+    cfg = SimpleNamespace(enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=0,
+                          fundamental_stage_timeout_seconds=5, fundamental_fetch_timeout_seconds=1,
+                          fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    calls = []
+
+    def refresh(symbol):
+        calls.append(symbol)
+        return SimpleNamespace(pe_ratio=16.5)
+
+    monkeypatch.setattr(manager, "get_realtime_quote", refresh)
+    for method in ("get_capital_flow_context", "get_dragon_tiger_context", "get_board_context"):
+        monkeypatch.setattr(manager, method, lambda *a, **k: {"status": "not_supported"})
+    monkeypatch.setattr(manager._fundamental_adapter, "get_fundamental_bundle", lambda *a, **k: {
+        "growth": {}, "earnings": {"financial_report": {"report_date": "2026-09-30"}},
+        "status": "partial", "errors": [], "source_chain": []})
+    monkeypatch.setattr(manager._fundamental_adapter, "get_supplement", lambda symbol, key, period: {
+        "institution": {"scope": "fund_only", "fund_count": 3, "report_date": period},
+        "earnings": {}, "source_chain": [], "errors": []})
+    quote = SimpleNamespace(code="000026", market="cn", pe_ratio=15.5, is_stale=False)
+    ctx = manager.get_fundamental_context("000026", analysis_quote=quote)
+    assert not calls
+    assert ctx["valuation"]["data"]["pe_ratio"] == 15.5
+    assert ctx["coverage"]["institution"] == "partial"
+    assert "institution_count" not in ctx["institution"]["data"]
+    for mismatch in ({"code": "300308"}, {"market": "hk"}, {"is_stale": True}, {"is_stale": None}):
+        other = SimpleNamespace(**{**vars(quote), **mismatch})
+        ctx = manager.get_fundamental_context("000026", analysis_quote=other)
+        assert ctx["valuation"]["data"]["pe_ratio"] == 16.5
+    assert calls == ["000026"] * 4
+    close = date(2026, 12, 31)
+    quote.is_stale = True
+    quote.provider_timestamp = "2026-12-31T15:00:00+08:00"
+    quote.fetched_at = "2026-12-31T19:10:00+08:00"
+    ctx = manager.get_fundamental_context("000026", analysis_quote=quote, close_date=close)
+    assert ctx["valuation"]["data"]["pe_ratio"] == 15.5
+    assert calls == ["000026"] * 4
+    for stamp in ("2026-12-30T15:00:00+08:00", "2026-12-31T14:59:00+08:00", "2026-12-31T19:11:00+08:00"):
+        quote.provider_timestamp = stamp
+        ctx = manager.get_fundamental_context("000026", analysis_quote=quote, close_date=close)
+        assert ctx["valuation"]["data"]["pe_ratio"] is None
+        assert "unverified_close_valuation" in ctx["valuation"]["errors"]
+
+
+def test_hk_close_recovers_statement_without_mixing_undated_metrics(monkeypatch):
+    from datetime import date
+
+    manager = DataFetcherManager(fetchers=[])
+    cfg = SimpleNamespace(enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=900,
+                          fundamental_stage_timeout_seconds=5, fundamental_fetch_timeout_seconds=2,
+                          fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    monkeypatch.setattr(manager, "get_realtime_quote", lambda _: None)
+    monkeypatch.setattr(manager._yfinance_fundamental_adapter, "get_fundamental_bundle", lambda code: {
+        "status": "partial", "growth": {"roe": 45}, "earnings": {"financial_report": {"revenue": 999}},
+        "source_chain": [], "errors": ["missing_statement"]})
+    calls = []
+
+    def fallback(symbol, anchor):
+        calls.append((symbol, anchor.date()))
+        return {"growth": {"net_profit_yoy": 9.8},
+                "earnings": {"financial_report": {"report_date": "2026-06-30", "revenue": 100}},
+                "source_chain": ["akshare:stock_financial_hk_analysis_indicator_em"]}
+
+    monkeypatch.setattr("src.services.research_evidence.hk_period_evidence", fallback)
+    ordinary = manager.get_fundamental_context("HK02382")
+    assert ordinary["growth"]["data"]["roe"] == 45 and not calls
+    close_day = date(2026, 12, 31)
+    recovered = manager.get_fundamental_context("HK02382", close_date=close_day)
+    assert calls == [("HK02382", close_day)]
+    assert recovered["growth"]["data"] == {"net_profit_yoy": 9.8}
+    assert recovered["earnings"]["data"]["financial_report"]["revenue"] == 100
+    assert "missing_statement" in recovered["earnings"]["errors"]

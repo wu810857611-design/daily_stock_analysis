@@ -2,6 +2,8 @@
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from src.core.exchange_schedule import calendar_for_day
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CLOSE_TIME = time(18)
 # Both A/H continuous sessions start later; reserve the pre-open period too.
@@ -29,7 +31,7 @@ def close_open_markets(trade_date: str) -> set[str]:
 
     target = date.fromisoformat(trade_date)
     return {market for market, exchange in (("cn", "XSHG"), ("hk", "XHKG"))
-            if xcals.get_calendar(exchange).is_session(target)}
+            if calendar_for_day(xcals.get_calendar(exchange), target).is_session(target)}
 
 
 def resolve_close_context(*, event: str, schedule: str, created_at: str,

@@ -87,7 +87,7 @@ _MOMENTUM_WINDOW = re.compile(r"(?<![\dA-Za-z])(?P<days>20|60)\s*(?:个?\s*交�
 _CLAIMS = {
     "change_pct": rf"(?P<label>日(?:内)?(?:涨跌幅|涨幅|跌幅|涨跌)|日涨|日跌|当日涨跌幅|当日涨幅?|当日跌幅?|(?P<reported>涨跌幅|涨幅?|跌幅?))\s*(?:约|为|达|达到|了|：|:|=)?\s*(?P<number>{_NUMBER})\s*[%％]",
     "price": rf"(?:快照价|最新价|现价|当前股?价|收盘价?|收报|收)\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(港元|港币|人民币|元|HKD|CNY)?",
-    "turnover_rate": rf"换手率?\s*(?:为|约|达|：|:|=)?\s*({_NUMBER})\s*[%％]",
+    "turnover_rate": rf"换手率?\s*(?:为|约|达到?|：|:|=)?\s*({_NUMBER})\s*[%％]",
     "amount": rf"成交额\s*(?:约|为|：|:|=)?\s*({_NUMBER})\s*(亿|万)?\s*(港元|港币|人民币|元|HKD|CNY)?",
     "pe": rf"(?:(?<![A-Za-z])PE(?![A-Za-z])(?:\(TTM\))?|市盈率(?:\(TTM\))?)\s*(?:约|为|：|:|=)?\s*({_NUMBER})",
     "pb": rf"(?:(?<![A-Za-z])PB(?![A-Za-z])|市净率)\s*(?:约|为|：|:|=)?\s*({_NUMBER})",
@@ -181,7 +181,7 @@ def _wire_turnover(item: Mapping, code: str, name: str, snapshot: str, records: 
         return
     if not published.tzinfo or not fetched.tzinfo or published > fetched:
         return
-    if (published.utcoffset() != timedelta(hours=8) or published.date() != fetched.date()
+    if (published.utcoffset() != timedelta(hours=8)
             or not re.match(rf"^{re.escape(name)}[（(]{code[2:]}(?:\.HK)?[)）](?:盘中|早盘|午后)", str(item.get("title") or ""))):
         return
     lead = re.split(r"[。；;！？\n]", str(item.get("snippet") or ""), maxsplit=1)[0]
@@ -195,7 +195,12 @@ def _wire_turnover(item: Mapping, code: str, name: str, snapshot: str, records: 
         if 0 < value < math.inf:
             stamp = published.isoformat(timespec="minutes")[:16]
             key = ("wire_amount", (str(item["source"]), stamp))
-            records.setdefault(key, set()).add((_wire_quote_key(trade[3]), value))
+            quote = _wire_quote_key(trade[3])
+            records.setdefault(key, set()).add((quote, value))
+            if "截至发稿" in quote:
+                summary = quote.split("截至发稿", 1)[1]
+                records.setdefault(("wire_summary", (str(item["source"]), published.date().isoformat(),
+                                                     quote[:2], summary)), set()).add(value)
 
 
 # Only admit source-specific figures with an identifiable issuer, date and unit.
@@ -247,7 +252,8 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                 day = date.fromisoformat(str(item.get("published_date") or "")[:10])
             except ValueError:
                 continue
-            if day == current and offshore and block == "announcements_and_news":
+            if (day <= current and offshore and block == "announcements_and_news"
+                    and str(item.get("published_at") or "")[:10] == day.isoformat()):
                 _wire_turnover(item, code, name, str(facts.get("snapshot_fetched_at") or ""), records)
             if day >= current:
                 continue
@@ -323,6 +329,10 @@ def _dated_evidence(candidate: Mapping[str, Any], cutoff: str) -> dict:
                     rf"{re.escape(name)}因(?:成为)?日(涨|跌)幅达到?(\d+(?:\.\d+)?)%的前\d+只证券上榜", snippet,
                 ):
                     records.setdefault(("listing_" + reason[1], day), set()).add(float(reason[2]))
+                for reason in re.finditer(
+                    rf"{re.escape(name)}因(?:成为)?日换手率达到?(\d+(?:\.\d+)?)%的前\d+只证券上榜", snippet,
+                ):
+                    records.setdefault(("listing_turnover", day), set()).add(float(reason[1]))
                 # Parse the issuer-led closing sentence, never unrelated
                 # numbers elsewhere in a multi-issuer story.
                 for row in re.finditer(
@@ -417,7 +427,7 @@ def _closing_summary_label(field: str, prefix: str, match: re.Match,
 
 
 def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: str, *,
-                  same_day: bool = False, code: str = "") -> set[float] | None:
+                  same_day: bool = False, code: str = "", currency: str = "") -> set[float] | None:
     """Resolve a metric in one dated clause. None means live, empty means unverified."""
     clause = re.split(r"[。！？；;\n]", prefix)[-1]
     if field == "change_pct" and "异常期间" in clause:
@@ -428,6 +438,16 @@ def _dated_values(field: str, prefix: str, records: dict, cutoff: str, suffix: s
                 return set()
             return records.get(("period_change", _window_dates(period, cutoff)), set())
     if field == "amount" and code.startswith("HK"):
+        historical = re.fullmatch(
+            r"\s*(\d{4}-\d{2}-\d{2})([^（）()，,。；;\s]{1,30}?)新闻[：:]当日(早盘|午后|盘中)"
+            r"([涨跌]\d+(?:\.\d+)?[%％]报\d+(?:\.\d+)?港元)[、，,]\s*", clause,
+        )
+        if historical:
+            if (currency != "港元" or historical[1] >= cutoff or not re.match(
+                    r"[（(]盘中快照[，,]非收盘数据[）)]", suffix)):
+                return set()
+            return records.get(("wire_summary", (historical[2], historical[1], historical[3],
+                                                  _wire_quote_key(historical[4]))), set())
         summary = re.fullmatch(
             r"\s*([^（）()，,。；;\s]{1,30}?)(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})"
             r"新闻记录盘中([涨跌]\d+(?:\.\d+)?[%％]报\d+(?:\.\d+)?港元)[、，,]\s*", clause,
@@ -613,10 +633,15 @@ def validate_review_facts(review: Mapping[str, Any], candidate: Mapping[str, Any
                 metric = field
                 if field == "change_pct" and _LISTING_REASON.match(text, match.start()):
                     metric = "listing_" + match["label"][1]
+                if (field == "turnover_rate" and re.search(r"因(?:成为)?日$", prefix)
+                        and re.match(r"\s*换手率达", match[0])
+                        and re.match(r"(?:的前\d+只证券)?上(?:龙虎榜|榜)", text[match.end():])):
+                    metric = "listing_turnover"
                 if not momentum_field and (field != "price" or closing_price):
                     sourced = _dated_values(
                         metric, prefix, dated, cutoff, text[match.end():match.end() + 52],
                         code=str(candidate.get("code") or ""),
+                        currency=match[3] if field == "amount" else "",
                         same_day=field == "change_pct" and match.group("label").startswith("当日"),
                     )
                 if metric != field:

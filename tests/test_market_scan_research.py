@@ -957,7 +957,7 @@ def test_conflicting_exact_issuer_is_not_bypassed_by_map_fallback(configured, mo
      "瀛通通讯（002861.SZ）、芯瑞达（002983.SZ）封上涨停板。", False),
     ("HK00857", "中国石油股份", "油煤双线走强，中国石油、陕西煤业涨超4%",
      "能源ETF标的指数成分股多数上涨：中国石油涨超4%，中国石化涨超3%。", False),
-    ("600408", "安泰集团", "安泰集团11月18日龙虎榜数据",
+    ("600408", "安泰集团", "安泰集团{event_day}龙虎榜数据",
      "上交所披露，安泰集团600408因换手率达23.23%上榜，营业部净买入1.55亿元。", True),
     ("002535", "林州重机", "今日19只个股异动",
      "涨幅排名 证券代码 证券简称。林州重机（002535.SZ）公告称已收到行政处罚决定书。", True),
@@ -969,9 +969,11 @@ def test_market_scan_roundup_mentions_do_not_fill_direct_news(
 ):
     ak, service = isolated_sources
     service._providers = [Provider("Failed", news_error)]
+    published = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=1)
+    title = title.format(event_day=published.strftime("%m月%d日"))
     monkeypatch.setattr(ak, "stock_news_em", lambda **kwargs: pd.DataFrame([{
         "新闻标题": title, "新闻内容": snippet, "新闻链接": "https://finance.eastmoney.com/a/test.html",
-        "文章来源": "测试媒体", "发布时间": (datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=1)).isoformat(),
+        "文章来源": "测试媒体", "发布时间": published.isoformat(),
     }]))
     result = ScanResearchCollector(6)({"code": code, "name": name})
     news = result["announcements_and_news"]
@@ -1492,3 +1494,31 @@ def test_cninfo_555_uses_direct_exchange_and_suppresses_duplicate_requests(isola
         assert result["announcements"]["items"][0]["source"] == "sse"
         attempts = [d["provider"] for d in result["diagnostics"] if d["provider"].startswith("cninfo:")]
         assert attempts == (["cninfo:issuer_lookup:603259"] if code == "603259" else [])
+
+
+def test_hk_directory_reused_across_symbols_and_chinese_pdfs(isolated_sources, monkeypatch):
+    from src.services import market_scan_research as research, research_evidence as evidence
+
+    day = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=1)
+
+    def exchange(url, params, referer):
+        if "activestock_sehk_c" in url:
+            return [{"c": "981", "i": 31}, {"c": "02269", "i": 32}]
+        assert "titleSearchServlet.do" in url
+        ticker = {"31": "00981", "32": "02269"}[str(params["stockId"])]
+        return {"recordCnt": 1, "result": [
+            {"STOCK_CODE": ticker, "TITLE": "公告", "DATE_TIME": day.strftime("%d/%m/%Y %H:%M"),
+             "FILE_LINK": f"/listedco/listconews/sehk/{day:%Y/%m%d}/{day:%Y%m%d}00757_c.pdf"}]}
+
+    monkeypatch.setattr(evidence, "_exchange_json", exchange)
+    monkeypatch.setattr(research, "announcement_excerpt",
+                        lambda *args, **kw: {"body_excerpt_available": True, "excerpt": "发行人正文摘录"})
+    collector = ScanResearchCollector(10)
+    collector._cninfo_retry_at = float("inf")
+    for code in ["HK00981", "HK02269"]:
+        result = collector({**CANDIDATE, "code": code})
+        assert result["announcements"]["body_excerpt_count"] == 1, result["announcements"]
+        assert result["announcements"]["items"][0]["source"] == "hkex"
+        if code == "HK02269":
+            assert any(d["provider"].startswith("hkex:active:") and d["result"] == "cache_hit"
+                       for d in result["diagnostics"])

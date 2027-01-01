@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import logging
 import re
 import time
+import unicodedata
 
 import requests
 
@@ -61,7 +62,7 @@ def rss_headlines(name, code, now, days):
 def _headline_issue(title, code, first_date, today):
     if re.search(r"股价行情[_|]|_讨论_资讯|股吧[_（(]|股票行情走势[_|]", title):
         return "quote_page"
-    if not re.search(r"股价|现价|下跌|上涨|涨幅|跌幅|融资净|融券|收盘|涨停|跌停|[涨跌](?:超|近|逾|约|达)?\s*\d+(?:\.\d+)?[%％]", title):
+    if not re.search(r"龙虎榜|换手率|收报|成交额|成交量|股价|现价|下跌|上涨|涨幅|跌幅|融资净|融券|收盘|涨停|跌停|[涨跌](?:超|近|逾|约|达)?\s*\d+(?:\.\d+)?[%％]", title):
         return ""
     listings = re.findall(r"[（(]\s*(?:HK|SH|SZ|BJ)?(\d{5,6})(?:\.(?:HK|SH|SZ|BJ))?\s*[）)]", title, re.I)
     listings.extend(re.findall(r"(?<!\d)(\d{5,6})\.(?:HK|SH|SZ|BJ)(?![A-Za-z])", title, re.I))
@@ -84,6 +85,15 @@ def _headline_issue(title, code, first_date, today):
 
 def listing_news(item, code, name, first_date, today):
     """Keep an independently stated issuer event apart from another listing's price."""
+    # A sibling listing's opening sentence can leave unscoped prices behind.
+    if re.fullmatch(r"[036][0-9]{5}", code):
+        issuer = re.sub(r"[ＡA]$", "", name or "").strip()
+        text = unicodedata.normalize("NFKC", f"{item.title}\n{item.snippet or ''}")
+        sibling = (re.search(r"(?:\(|股票代码[: ]*|证券代码[: ]*|SZ|SH)(?:200|900)\d{3}(?!\d)", text, re.I)
+                   or (issuer and re.search(re.escape(issuer) + r"\s*(?:B(?![A-Za-z])|(?:200|900)\d{3}(?!\d))",
+                                            text, re.I)))
+        if sibling and re.search(r"龙虎榜|收报|收盘|成交额|换手率|涨跌幅|[涨跌](?:幅|停|超|\d)", text):
+            return None, "other_listing_quote"
     issue = _headline_issue(item.title, code, first_date, today)
     if issue == "other_listing_quote" and name:
         prefix, marker, _ = item.title.partition(name)
